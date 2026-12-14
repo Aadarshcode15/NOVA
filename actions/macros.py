@@ -66,14 +66,14 @@ def _save(macros: dict) -> None:
 
 TRIGGERS = (
     "record", "save this as", "stop recording", "done recording",
-    "run ", "play ", "execute ", "start ",
+    "run ", "execute ", "start ",
     "list my routines", "list routines", "list my macros", "show routines",
     "delete routine", "delete macro", "remove routine",
 )
 
 _RECORD_START  = ("record", "save this as", "start recording")
 _RECORD_STOP   = ("stop recording", "done recording", "finish recording", "save routine")
-_RUN           = ("run ", "play ", "execute ", "start ")
+_RUN           = ("run ", "execute ", "start ")
 _LIST          = ("list my routines", "list routines", "list my macros", "show routines",
                   "what routines", "what macros")
 _DELETE        = ("delete routine", "delete macro", "remove routine", "remove macro")
@@ -134,8 +134,8 @@ def handle_macro(command: str) -> bool:
         return True
 
     # ── Run routine ─────────────────────────────────────────────
-    if any(t in c for t in ("run ", "play ", "execute ")):
-        name   = _extract_name(command, ("run ", "play ", "execute ", "start "))
+    if any(t in c for t in ("run ", "execute ", "start ")):
+        name   = _extract_name(command, ("run ", "execute ", "start "))
         macros = _load()
 
         # Fuzzy match: find closest routine name

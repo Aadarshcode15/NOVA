@@ -8,5 +8,10 @@
     "Set volume to 70",
     "Set brightness to 100",
     "Open Steam"
+  ],
+  "night routine": [
+    "Set brightness to 80.",
+    "Set volume to 70.",
+    "Lofi Music on YouTube"
   ]
 }
