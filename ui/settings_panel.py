@@ -228,6 +228,35 @@ class SettingsPanel(QDialog):
         spd_wrap.setLayout(spd_row)
         lay.addWidget(self._row("Voice speed", spd_wrap))
 
+        lay.addWidget(self._divider())
+        lay.addWidget(self._section("HANDS-FREE & MINI HUD"))
+
+        self._earcons_cb = QCheckBox("Play subtle audio chimes (wake, ok, dictate, confirm)")
+        self._earcons_cb.setChecked(bool(v.get("earcons_enabled", True)))
+        lay.addWidget(self._row("Audio earcons", self._earcons_cb))
+
+        self._hud_mode_combo = QComboBox()
+        for val, label in [
+            ("auto", "Auto (show when N.O.V.A is unfocused & active)"),
+            ("always", "Always visible"),
+            ("off", "Off (manual toggle only)"),
+        ]:
+            self._hud_mode_combo.addItem(label, val)
+        hud_idx = max(0, self._hud_mode_combo.findData(str(v.get("floating_hud_mode", "auto"))))
+        self._hud_mode_combo.setCurrentIndex(hud_idx)
+        lay.addWidget(self._row("Floating Mini HUD", self._hud_mode_combo))
+
+        self._barge_in_cb = QCheckBox("Interrupt assistant speech by talking over playback")
+        self._barge_in_cb.setChecked(bool(v.get("barge_in_enabled", True)))
+        lay.addWidget(self._row("Voice barge-in", self._barge_in_cb))
+
+        self._followup_combo = QComboBox()
+        for secs, label in [(0, "Disabled"), (5, "5 seconds"), (8, "8 seconds (recommended)"), (12, "12 seconds")]:
+            self._followup_combo.addItem(label, secs)
+        fu_idx = max(0, self._followup_combo.findData(int(v.get("followup_window_secs", 8))))
+        self._followup_combo.setCurrentIndex(fu_idx)
+        lay.addWidget(self._row("Hot follow-up", self._followup_combo))
+
         lay.addStretch()
         return w
 
@@ -415,6 +444,10 @@ class SettingsPanel(QDialog):
                 "speak_typed_responses": self._speak_typed_cb.isChecked(),
                 "ptt_hotkey":            self._ptt_combo.currentText(),
                 "active_duration_secs":  self._active_win_combo.currentData(),
+                "earcons_enabled":       self._earcons_cb.isChecked(),
+                "floating_hud_mode":     self._hud_mode_combo.currentData(),
+                "barge_in_enabled":      self._barge_in_cb.isChecked(),
+                "followup_window_secs":  self._followup_combo.currentData(),
             },
             "briefing": {
                 "time":     time_str,

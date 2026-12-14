@@ -653,6 +653,11 @@ def stream_query(
     full_response = ""
     used_engine = eng
 
+    from core.reply_context import get_reply_context
+    from core.voice import is_turn_aborted
+    rctx = get_reply_context()
+    active_turn_id = rctx.turn_id if rctx else None
+
     for attempt in _FALLBACK_CHAIN.get(eng, [eng]):
         stream_fn = _STREAM_FN.get(attempt)
         if not stream_fn:
@@ -661,6 +666,9 @@ def stream_query(
         collected: list[str] = []
         try:
             for token in stream_fn(text, asst, mode=mode):
+                if is_turn_aborted(active_turn_id):
+                    log.info(f"[Engine:Stream] Turn aborted mid-explanation ({attempt.upper()}).")
+                    break
                 collected.append(token)
                 buffer += token
                 if on_sentence:
@@ -675,7 +683,7 @@ def stream_query(
                         buffer = rest
             full_response = "".join(collected).strip()
             if full_response:
-                if on_sentence and buffer.strip():
+                if on_sentence and buffer.strip() and not is_turn_aborted(active_turn_id):
                     on_sentence(buffer.strip())
                 if attempt != eng:
                     log.warning(f"[Engine:Stream] Fell back to {attempt.upper()}")

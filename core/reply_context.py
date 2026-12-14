@@ -1,19 +1,20 @@
 # core/reply_context.py
 """Thread-local command execution context for hybrid voice vs UI chat output."""
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 _tls = threading.local()
 
 
 @dataclass
 class ReplyContext:
-    source: str = "voice"         # "voice" | "text" | "system"
+    source: str = "voice"         # "voice" | "text" | "system" | "agent"
     assistant: str = "nova"
     speak_enabled: bool = True
     turn_id: str | None = None
     engine: str = ""
     emitted: bool = False
+    capture: list[str] | None = field(default=None)
 
 
 def get_reply_context() -> ReplyContext | None:

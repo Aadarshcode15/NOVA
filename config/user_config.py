@@ -42,6 +42,10 @@ DEFAULTS: dict[str, Any] = {
         "speak_typed_responses": False,
         "ptt_hotkey":            DEFAULT_PTT_HOTKEY,
         "active_duration_secs":  ACTIVE_DURATION_SECS,
+        "earcons_enabled":       True,
+        "floating_hud_mode":     "auto",   # "auto" | "always" | "off"
+        "barge_in_enabled":      True,
+        "followup_window_secs":  8,
     },
     "briefing": {
         "time":     "08:00",

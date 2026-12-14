@@ -18,7 +18,7 @@ from core.engine import (
 from core.logger import log
 from core import perf
 from core.reply_context import ReplyContext, push_reply_context
-from core.voice import emit_response, speak, speak_tts_chunk, stop_speaking
+from core.voice import clear_abort_for_new_turn, emit_response, speak, speak_tts_chunk, stop_speaking
 
 _EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="NovaCmd")
 
@@ -41,6 +41,14 @@ def shutdown_executor() -> None:
 def _sys():
     from actions.system_control import handle_system
     return handle_system
+
+def _window():
+    from actions.window_control import handle_window_control
+    return handle_window_control
+
+def _dictation():
+    from actions.dictation import handle_dictation_command
+    return handle_dictation_command
 
 def _spotify():
     from actions.spotify import handle_spotify
@@ -122,7 +130,17 @@ def _macros():
 # ── Fast built-in handlers ─────────────────────────────────
 
 def _handle_interrupt(command: str) -> bool:
-    if command in ("stop talking", "stop speaking", "be quiet", "quiet", "silence", "hush"):
+    norm = re.sub(r"[^\w\s]", "", (command or "").lower()).strip()
+    norm = re.sub(r"^(?:hey\s+)?(?:nova|sora)\b[\s,]*", "", norm).strip()
+    norm = re.sub(r"\bplease\b", "", norm).strip()
+    norm = re.sub(r"\s+", " ", norm)
+    triggers = {
+        "stop talking", "stop speaking", "stop explaining", "stop reading",
+        "stop talking now", "be quiet", "quiet", "silence", "pause talking",
+        "hush", "shut up", "stop it", "enough", "stop", "wait", "wait a second",
+        "hold on", "ok stop", "okay stop",
+    }
+    if norm in triggers or (len(norm.split()) <= 4 and norm.startswith(("stop talking", "stop speaking", "stop explaining", "be quiet", "shut up"))):
         stop_speaking()
         return True
     return False
@@ -151,7 +169,11 @@ def _handle_engine_switch(command: str) -> bool:
 
 
 def _handle_exit(command: str) -> bool:
-    if any(k in command for k in ("shut down", "shutdown", "exit nova", "goodbye nova", "stop nova")):
+    c = command.lower().strip()
+    # Never hijack Windows OS power commands like "shut down my pc" or "cancel shutdown"
+    if any(w in c for w in ("pc", "computer", "laptop", "windows", "system", "machine", "cancel")):
+        return False
+    if any(k in c for k in ("shut down", "shutdown", "exit nova", "goodbye nova", "stop nova", "quit nova", "exit sora", "stop sora")):
         speak("Signing off. Have a great day.")
         from core.voice import _fire
         threading.Timer(1.2, lambda: _fire("shutdown")).start()
@@ -297,6 +319,11 @@ def route(
 
     with push_reply_context(ctx):
         try:
+            from core.confirm import try_resolve_voice
+            if try_resolve_voice(command):
+                _finalize_silent_turn(ctx, command)
+                return
+
             if is_awaiting_note():
                 capture_and_save(command)
                 _finalize_silent_turn(ctx, command)
@@ -311,15 +338,33 @@ def route(
                 _finalize_silent_turn(ctx, command)
                 return
 
+            from actions.dictation import is_dictating, handle_dictated_input
+            if is_dictating():
+                handle_dictated_input(command)
+                _finalize_silent_turn(ctx, command)
+                return
+
             # Fast built-in handlers
             if _handle_interrupt(c):          _finalize_silent_turn(ctx, command); return
+            clear_abort_for_new_turn()
             if _handle_exit(c):               _finalize_silent_turn(ctx, command); return
             if _handle_engine_switch(c):      _finalize_silent_turn(ctx, command); return
+
+            # Compound multi-step requests -> structured tool-calling agent
+            from core.agent import is_compound_command, run_agent
+            if is_compound_command(command):
+                handled, _ = run_agent(command, assistant=asst, source=source, turn_id=turn_id)
+                if handled:
+                    _finalize_silent_turn(ctx, command)
+                    return
+
             if _handle_time_date(c):          _finalize_silent_turn(ctx, command); return
             if _handle_briefing(c):           _finalize_silent_turn(ctx, command); return
             if _handle_settings(command):     _finalize_silent_turn(ctx, command); return
             if _handle_history_search(command): _finalize_silent_turn(ctx, command); return
             if _handle_perf_stats(c):         _finalize_silent_turn(ctx, command); return
+            if _dictation()(command):         _finalize_silent_turn(ctx, command); return
+            if _window()(command):            _finalize_silent_turn(ctx, command); return
             if _clipboard()(command):         _finalize_silent_turn(ctx, command); return
             if _file_analyzer()(command):     _finalize_silent_turn(ctx, command); return
             if _macros()(command):            _finalize_silent_turn(ctx, command); return
@@ -342,6 +387,8 @@ def route(
                     "todo":      lambda: _todo()(c),
                     "whatsapp":  lambda: _whatsapp()(command),
                     "system":    lambda: _sys()(c),
+                    "window":    lambda: _window()(command),
+                    "dictation": lambda: _dictation()(command),
                     "youtube":   lambda: _youtube()(command),
                     "files":     lambda: _files()(command),
                     "code":      lambda: _code()(command),

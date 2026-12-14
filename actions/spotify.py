@@ -38,6 +38,20 @@ def handle_spotify(command: str) -> bool:
 
     sp = _get_spotify()
     if sp is None:
+        # Fallback to universal Windows media keys when Spotify API is not connected
+        from actions.window_control import trigger_media_action
+        if "pause" in c or ("stop" in c and "music" in c) or any(k in c for k in ("resume", "continue", "unpause")):
+            trigger_media_action("play_pause")
+            speak("Toggled media playback.")
+            return True
+        if any(k in c for k in ("next", "skip")):
+            trigger_media_action("next")
+            speak("Next track.")
+            return True
+        if any(k in c for k in ("previous", "last song", "go back")):
+            trigger_media_action("previous")
+            speak("Previous track.")
+            return True
         speak("Spotify is not connected. Please set your Spotify API keys in the config.")
         return True
 

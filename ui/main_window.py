@@ -28,8 +28,10 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from actions.dictation import is_dictating, start_dictation, stop_dictation
 from config import user_config
 from config.settings import APP_VERSION, UI_HEIGHT, UI_TITLE, UI_WIDTH
+from core import confirm
 from core.command_router import submit_command
 from core.engine import (
     Engine,
@@ -55,6 +57,7 @@ from core.voice import (
     stop_speaking,
     trigger_ptt,
 )
+from ui.floating_hud import FloatingHUD
 from ui.styles import PALETTE, accent_for, build_stylesheet, rgba, vector_icon
 from ui.widgets import CircularVisualizer, MessageCard, SystemMonitor, WaveformBar
 from ui.workspace_drawer import WorkspaceDrawer
@@ -132,9 +135,13 @@ class NovaWindow(QMainWindow):
     sig_response     = pyqtSignal(dict)
     sig_nova_mode    = pyqtSignal(str)
     sig_audio_level  = pyqtSignal(float)
-    sig_open_settings = pyqtSignal()
-    sig_shutdown     = pyqtSignal()
-    sig_reminder_due = pyqtSignal(dict)
+    sig_open_settings   = pyqtSignal()
+    sig_shutdown        = pyqtSignal()
+    sig_reminder_due    = pyqtSignal(dict)
+    sig_dictation_state = pyqtSignal(dict)
+    sig_confirm_request = pyqtSignal(dict)
+    sig_confirm_cleared = pyqtSignal(dict)
+    sig_followup_state  = pyqtSignal(bool)
 
     def __init__(self):
         super().__init__()
@@ -143,6 +150,10 @@ class NovaWindow(QMainWindow):
         self.setMinimumSize(1160, 720)
 
         self._tray = None
+        self._hud = None
+        self._hud_manual: bool | None = None
+        self._dictating = False
+        self._active_confirm_id = ""
         self._msg_count = 0
         self._orb_compact = False
         self._hotkey_filter = None
@@ -150,13 +161,18 @@ class NovaWindow(QMainWindow):
         self._last_greet_hour = -1
 
         from core.voice import get_state
+        self._current_voice_state = get_state()
         self._build_ui()
+        self._build_hud()
         self._apply_persona_theme(get_assistant())
-        self._on_state(get_state())
+        self._on_state(self._current_voice_state)
         self._start_timers()
         self._connect_signals()
         self._register_voice_callbacks()
         self._setup_hotkeys()
+        app = QApplication.instance()
+        if app is not None:
+            app.focusWindowChanged.connect(lambda _w: self._sync_hud_visibility())
 
         from actions.reminder import on_reminder_due
         on_reminder_due(lambda rem: self.sig_reminder_due.emit(rem))
@@ -342,6 +358,13 @@ class NovaWindow(QMainWindow):
         time_col.addWidget(self._date)
         lay.addLayout(time_col)
 
+        self._hud_top_btn = QPushButton("Mini HUD")
+        self._hud_top_btn.setObjectName("secondaryBtn")
+        self._hud_top_btn.setFixedHeight(30)
+        self._hud_top_btn.setToolTip("Show or hide the always-on-top Floating Mini HUD")
+        self._hud_top_btn.clicked.connect(self._toggle_hud)
+        lay.addWidget(self._hud_top_btn)
+
         brief_btn = self._icon_btn("sun", "Run Morning Briefing")
         brief_btn.clicked.connect(lambda: self._submit_text_command("morning briefing"))
         drawer_btn = self._icon_btn("chat", "Toggle Workspace Drawer")
@@ -397,10 +420,11 @@ class NovaWindow(QMainWindow):
         self._mic_btn.setFixedHeight(32)
         self._mic_btn.clicked.connect(self._on_mute)
 
-        self._ptt_btn = QPushButton("Push-to-Talk")
+        self._ptt_btn = QPushButton("PTT")
         self._ptt_btn.setIcon(vector_icon("bolt", PALETTE["nova"], 14))
         self._ptt_btn.setObjectName("primaryBtn")
         self._ptt_btn.setFixedHeight(32)
+        self._ptt_btn.setToolTip("Push-to-Talk (Ctrl+Space)")
         self._ptt_btn.clicked.connect(trigger_ptt)
 
         self._stop_btn = QPushButton("Stop Speaking")
@@ -409,6 +433,13 @@ class NovaWindow(QMainWindow):
         self._stop_btn.setFixedHeight(32)
         self._stop_btn.clicked.connect(stop_speaking)
         self._stop_btn.setVisible(False)
+
+        self._dictate_btn = QPushButton("Dictate")
+        self._dictate_btn.setIcon(vector_icon("chat", PALETTE["nova"], 13))
+        self._dictate_btn.setObjectName("secondaryBtn")
+        self._dictate_btn.setFixedHeight(32)
+        self._dictate_btn.setToolTip("Type what you speak into any focused app ('send', 'new line', 'stop typing')")
+        self._dictate_btn.clicked.connect(self._toggle_dictation)
 
         self._speak_typed_cb = QCheckBox("Speak typed replies")
         self._speak_typed_cb.setChecked(bool(user_config.get("voice.speak_typed_responses", False)))
@@ -419,10 +450,48 @@ class NovaWindow(QMainWindow):
         ctrl_row.addWidget(self._mic_btn)
         ctrl_row.addWidget(self._ptt_btn)
         ctrl_row.addWidget(self._stop_btn)
+        ctrl_row.addWidget(self._dictate_btn)
         ctrl_row.addStretch()
         ctrl_row.addWidget(self._speak_typed_cb)
         orb_lay.addLayout(ctrl_row)
         lay.addWidget(orb_card)
+
+        # Inline Confirmation Banner (Voice + UI dual confirmation gate)
+        self._confirm_banner = QFrame()
+        self._confirm_banner.setObjectName("confirmBanner")
+        self._confirm_banner.setVisible(False)
+        self._confirm_banner.setStyleSheet(
+            f"#confirmBanner {{ background-color: {rgba(PALETTE['warning'], 0.12)}; "
+            f"border: 1px solid {rgba(PALETTE['warning'], 0.55)}; border-radius: 10px; }}"
+        )
+        cb_lay = QHBoxLayout(self._confirm_banner)
+        cb_lay.setContentsMargins(14, 10, 14, 10)
+        cb_lay.setSpacing(10)
+        cb_txt = QVBoxLayout()
+        cb_txt.setSpacing(2)
+        self._confirm_title = QLabel("CONFIRMATION REQUIRED")
+        self._confirm_title.setStyleSheet(f"color:{PALETTE['warning']}; font-size:11px; font-weight:800;")
+        self._confirm_detail = QLabel("")
+        self._confirm_detail.setWordWrap(True)
+        self._confirm_detail.setStyleSheet(f"color:{PALETTE['text_primary']}; font-size:12px;")
+        cb_hint = QLabel("Say 'Confirm' / 'Cancel' by voice or choose below:")
+        cb_hint.setStyleSheet(f"color:{PALETTE['text_dim']}; font-size:10px;")
+        cb_txt.addWidget(self._confirm_title)
+        cb_txt.addWidget(self._confirm_detail)
+        cb_txt.addWidget(cb_hint)
+        cb_lay.addLayout(cb_txt, 1)
+
+        self._confirm_yes_btn = QPushButton("Confirm")
+        self._confirm_yes_btn.setObjectName("primaryBtn")
+        self._confirm_yes_btn.setFixedHeight(32)
+        self._confirm_yes_btn.clicked.connect(lambda: confirm.resolve(True, self._active_confirm_id))
+        self._confirm_no_btn = QPushButton("Cancel")
+        self._confirm_no_btn.setObjectName("dangerBtn")
+        self._confirm_no_btn.setFixedHeight(32)
+        self._confirm_no_btn.clicked.connect(lambda: confirm.resolve(False, self._active_confirm_id))
+        cb_lay.addWidget(self._confirm_yes_btn)
+        cb_lay.addWidget(self._confirm_no_btn)
+        lay.addWidget(self._confirm_banner)
 
         # Conversation Feed
         feed_head = QHBoxLayout()
@@ -580,8 +649,78 @@ class NovaWindow(QMainWindow):
         self._vis.set_assistant(asst)
         self._wave.set_assistant(asst)
         self._drawer.set_assistant(asst)
+        if not self._dictating:
+            self._dictate_btn.setIcon(vector_icon("chat", accent, 13))
+        if self._hud:
+            self._hud.set_assistant(asst)
         self._sora_btn.setText("Switch to N.O.V.A" if asst == "sora" else "Switch to S.O.R.A")
         self._refresh_engine_btns()
+
+    def _build_hud(self) -> None:
+        self._hud = FloatingHUD()
+        self._hud.ptt_requested.connect(trigger_ptt)
+        self._hud.mute_requested.connect(self._on_mute)
+        self._hud.stop_speaking_requested.connect(stop_speaking)
+        self._hud.exit_dictation_requested.connect(lambda: stop_dictation(announce=True))
+        self._hud.restore_window_requested.connect(self._restore_from_hud)
+        self._hud.confirm_decision.connect(lambda ok, rid: confirm.resolve(ok, rid))
+        self._sync_hud_visibility()
+
+    def _restore_from_hud(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        self._sync_hud_visibility()
+
+    def _toggle_hud(self) -> None:
+        if not self._hud:
+            return
+        currently_shown = self._hud.isVisible()
+        self._hud_manual = not currently_shown
+        self._sync_hud_visibility()
+
+    def _toggle_dictation(self) -> None:
+        if is_dictating():
+            stop_dictation(announce=True)
+        else:
+            start_dictation()
+
+    def _sync_hud_visibility(self) -> None:
+        if not self._hud:
+            return
+        mode = str(user_config.get("voice.floating_hud_mode", "auto") or "auto").lower()
+        app = QApplication.instance()
+        active_win = app.activeWindow() if app else None
+        main_has_focus = (
+            active_win is not None
+            and active_win is not self._hud
+            and self.isVisible()
+            and not self.isMinimized()
+        )
+
+        if self._active_confirm_id and not main_has_focus:
+            should_show = True
+        elif self._hud_manual is not None:
+            should_show = self._hud_manual
+        elif mode == "off":
+            should_show = False
+        elif mode == "always":
+            should_show = True
+        else:  # "auto"
+            if main_has_focus:
+                should_show = False
+            else:
+                should_show = bool(
+                    self._dictating
+                    or self._active_confirm_id
+                    or self._current_voice_state in (VoiceState.LISTENING, VoiceState.THINKING, VoiceState.SPEAKING)
+                )
+
+        if should_show and not self._hud.isVisible():
+            self._hud.ensure_positioned()
+            self._hud.show()
+        elif not should_show and self._hud.isVisible():
+            self._hud.hide()
 
     def _refresh_engine_btns(self) -> None:
         eng = get_engine()
@@ -610,24 +749,30 @@ class NovaWindow(QMainWindow):
     def _connect_signals(self) -> None:
         self.sig_log.connect(lambda who, text: self._append_card(who, text))
         self.sig_state.connect(self._on_state)
-        self.sig_transcript.connect(
-            lambda d: self._append_card(d["who"], d["text"], source=d.get("source", "voice"))
-        )
+        self.sig_transcript.connect(self._on_transcript_received)
         self.sig_response.connect(self._on_response_received)
         self.sig_nova_mode.connect(self._on_nova_mode_change)
         self.sig_audio_level.connect(self._on_audio_level)
         self.sig_open_settings.connect(self._open_settings)
         self.sig_shutdown.connect(self.force_quit)
         self.sig_reminder_due.connect(self._on_reminder_due)
+        self.sig_dictation_state.connect(self._on_dictation_state)
+        self.sig_confirm_request.connect(self._on_confirm_request)
+        self.sig_confirm_cleared.connect(self._on_confirm_cleared)
+        self.sig_followup_state.connect(self._on_followup_state)
 
     def _register_voice_callbacks(self) -> None:
-        voice_on("state_change", lambda s: self.sig_state.emit(s))
-        voice_on("transcript",   lambda d: self.sig_transcript.emit(d))
-        voice_on("response",     lambda d: self.sig_response.emit(d))
-        voice_on("nova_state",   lambda s: self.sig_nova_mode.emit(s))
-        voice_on("audio_level",  lambda lvl: self.sig_audio_level.emit(lvl))
-        voice_on("open_settings", lambda _=None: self.sig_open_settings.emit())
-        voice_on("shutdown",     lambda _=None: self.sig_shutdown.emit())
+        voice_on("state_change",    lambda s: self.sig_state.emit(s))
+        voice_on("transcript",      lambda d: self.sig_transcript.emit(d))
+        voice_on("response",        lambda d: self.sig_response.emit(d))
+        voice_on("nova_state",      lambda s: self.sig_nova_mode.emit(s))
+        voice_on("audio_level",     lambda lvl: self.sig_audio_level.emit(lvl))
+        voice_on("open_settings",   lambda _=None: self.sig_open_settings.emit())
+        voice_on("shutdown",        lambda _=None: self.sig_shutdown.emit())
+        voice_on("dictation_state", lambda d: self.sig_dictation_state.emit(d))
+        voice_on("confirm_request", lambda d: self.sig_confirm_request.emit(d))
+        voice_on("confirm_cleared", lambda d: self.sig_confirm_cleared.emit(d))
+        voice_on("followup_state",  lambda a: self.sig_followup_state.emit(bool(a)))
 
     def _start_timers(self) -> None:
         self._clock_timer = QTimer(self)
@@ -675,7 +820,8 @@ class NovaWindow(QMainWindow):
             self._ptt_shortcut.deleteLater()
         self._ptt_shortcut = QShortcut(QKeySequence(hotkey_str), self)
         self._ptt_shortcut.activated.connect(trigger_ptt)
-        self._ptt_btn.setText(f"Push-to-Talk ({hotkey_str})")
+        self._ptt_btn.setText(f"PTT ({hotkey_str})")
+        self._ptt_btn.setToolTip(f"Push-to-Talk ({hotkey_str})")
         self._bottom_hint.setText(f"PTT Hotkey: {hotkey_str}   |   F4: Mute   |   F11: Fullscreen")
 
         # Global Windows RegisterHotKey so PTT works even in tray/background
@@ -728,14 +874,67 @@ class NovaWindow(QMainWindow):
         self._msg_count = 0
         self._msg_badge.setText("0 messages")
 
+    def _on_transcript_received(self, d: dict) -> None:
+        text = d.get("text", "")
+        self._append_card(d["who"], text, source=d.get("source", "voice"))
+        if self._hud and text:
+            self._hud.set_caption(text, is_user=True)
+
     def _on_response_received(self, d: dict) -> None:
+        text = d.get("text", "")
         self._append_card(
             d.get("who", "nova"),
-            d.get("text", ""),
+            text,
             source=d.get("source", ""),
             engine=d.get("engine", ""),
         )
+        if self._hud and text:
+            self._hud.set_caption(text, is_user=False)
         self._drawer.refresh_all()
+
+    def _on_dictation_state(self, d: dict) -> None:
+        active = bool(d.get("active", False))
+        target = str(d.get("window") or d.get("target") or "")
+        self._dictating = active
+        accent = accent_for(get_assistant())
+        if active:
+            self._dictate_btn.setText("Stop Dictating")
+            self._dictate_btn.setIcon(vector_icon("stop", PALETTE["warning"], 13))
+            self._dictate_btn.setStyleSheet(
+                f"background-color:{rgba(PALETTE['warning'], 0.16)}; border:1px solid {rgba(PALETTE['warning'], 0.55)}; "
+                f"color:{PALETTE['warning']}; border-radius:8px; padding:0 12px; font-weight:700;"
+            )
+            self._hud_manual = None  # let auto mode surface HUD if user switches to target app
+        else:
+            self._dictate_btn.setText("Dictate")
+            self._dictate_btn.setIcon(vector_icon("chat", accent, 13))
+            self._dictate_btn.setStyleSheet("")
+        if self._hud:
+            self._hud.set_dictation_state(active, target)
+        self._sync_hud_visibility()
+
+    def _on_confirm_request(self, d: dict) -> None:
+        rid = str(d.get("id", ""))
+        title = str(d.get("title", "Confirm Action"))
+        detail = str(d.get("detail", ""))
+        self._active_confirm_id = rid
+        self._confirm_title.setText(f"CONFIRMATION REQUIRED: {title}")
+        self._confirm_detail.setText(detail)
+        self._confirm_banner.setVisible(True)
+        if self._hud:
+            self._hud.show_confirmation(rid, title, detail)
+        self._sync_hud_visibility()
+
+    def _on_confirm_cleared(self, _d: dict) -> None:
+        self._active_confirm_id = ""
+        self._confirm_banner.setVisible(False)
+        if self._hud:
+            self._hud.clear_confirmation()
+        self._sync_hud_visibility()
+
+    def _on_followup_state(self, active: bool) -> None:
+        if self._hud:
+            self._hud.set_followup_state(active)
 
     # ── Event Handlers ──────────────────────────────────────
     def _on_audio_level(self, lvl: float) -> None:
@@ -743,6 +942,7 @@ class NovaWindow(QMainWindow):
         self._wave.set_audio_level(lvl)
 
     def _on_state(self, state: str) -> None:
+        self._current_voice_state = state
         asst = get_assistant()
         accent = accent_for(asst)
         name = asst.upper()
@@ -765,6 +965,10 @@ class NovaWindow(QMainWindow):
         self._vis.set_assistant(asst)
         self._wave.set_state(state)
         self._wave.set_assistant(asst)
+        if self._hud:
+            self._hud.set_voice_state(state)
+            self._hud.set_assistant(asst)
+        self._sync_hud_visibility()
 
         if self._tray:
             self._tray.set_speaking(state == VoiceState.SPEAKING)
@@ -939,8 +1143,10 @@ class NovaWindow(QMainWindow):
 
     def _on_settings_applied(self, cfg: dict) -> None:
         self._speak_typed_cb.setChecked(bool(cfg.get("voice", {}).get("speak_typed_responses", False)))
+        self._hud_manual = None
         self._refresh_engine_btns()
         self._setup_hotkeys()
+        self._sync_hud_visibility()
         self._append_card("sys", "Settings updated and applied.")
 
     def _open_history(self) -> None:
@@ -965,12 +1171,14 @@ class NovaWindow(QMainWindow):
         self._vis.set_paused(True)
         self._wave.set_paused(True)
         super().hideEvent(event)
+        self._sync_hud_visibility()
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self.setAcceptDrops(True)
         self._vis.set_paused(False)
         self._wave.set_paused(False)
+        self._sync_hud_visibility()
 
     def dragEnterEvent(self, event) -> None:
         if event.mimeData().hasUrls():
@@ -1006,6 +1214,11 @@ class NovaWindow(QMainWindow):
             pass
         try:
             ctypes.windll.user32.UnregisterHotKey(None, _HOTKEY_ID)
+        except Exception:
+            pass
+        try:
+            if self._hud:
+                self._hud.close()
         except Exception:
             pass
         self._vis.set_paused(True)

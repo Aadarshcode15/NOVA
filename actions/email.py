@@ -337,6 +337,9 @@ def _send_email(service, command: str) -> ActionResult:
     ], key=len, reverse=True):
         body = body.lower().replace(strip, "").strip()
 
+    if contact_name and body.lower().startswith(contact_name.lower()):
+        body = body[len(contact_name):].strip()
+
     for connector in ["saying that", "saying", "to say that", "to say",
                       "with the message", "that", ":"]:
         if body.lower().startswith(connector):
@@ -352,11 +355,21 @@ def _send_email(service, command: str) -> ActionResult:
         f"Write a short email subject line (max 6 words) for: '{body}'",
         system="Return only the subject line. Nothing else."
     ) or "Message from NOVA"
+    subject = subject.strip()
+
+    from core.confirm import request_confirmation
+    approved = request_confirmation(
+        "Send Email",
+        f"To: {contact_name} ({email_address})\nSubject: {subject}\nMessage: {body[:140]}",
+        f"Send email to {contact_name} with subject {subject}? Say yes to confirm or cancel.",
+    )
+    if not approved:
+        return ActionResult(True, "Email cancelled.")
 
     # ── Build and send ──
     msg             = MIMEText(body)
     msg["to"]       = email_address
-    msg["subject"]  = subject.strip()
+    msg["subject"]  = subject
     raw_msg         = base64.urlsafe_b64encode(msg.as_bytes()).decode()
 
     service.users().messages().send(

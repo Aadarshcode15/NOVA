@@ -21,8 +21,8 @@ _last_category = "general"
 
 VALID_CATEGORIES = frozenset({
     "spotify", "weather", "news", "reminder", "todo", "whatsapp",
-    "system", "youtube", "files", "code", "search", "memory",
-    "vision", "desktop", "browser", "calendar", "email",
+    "system", "window", "dictation", "youtube", "files", "code", "search",
+    "memory", "vision", "desktop", "browser", "calendar", "email",
     "clipboard", "macro", "journal", "general",
 })
 
@@ -114,6 +114,24 @@ _RAW_FAST_INTENTS: list[tuple] = [
     # Code generation — before system so "build calculator in python" never opens calc.exe
     (r"^(write|create|build|make|generate|develop)\s+.*\b(in python|python|html|css|js|javascript|typescript|java|sql|code|script|program|website|webpage|calculator|form|game|api|bot)\b", "code", "write", {}),
     (r"^(run|fix|debug|explain|open|list)\s+(my |the )?(code|codes|script|program)s?\b", "code", "manage", {}),
+
+    # Dictation & Type-to-app
+    (r"^(dictat(?:ion|e) mode|(?:start|begin|enable) dictat(?:ion|ing)|start typing|voice typing|type mode|dictate\b)", "dictation", "start", {}),
+    (r"^type\s+(?!of\b)(?:in\s+\S+|this[:,]?|.+)",                               "dictation", "type",  {}),
+
+    # Window, Per-App Audio, Media & OS Power
+    (r"^(focus|bring up)\s+.+",                                                    "window", "focus",  {}),
+    (r"^(minimize|minimise|maximize|maximise)\s+.+",                               "window", "manage", {}),
+    (r"^snap(?:\s+.+?)?\s+(left|right)$",                                          "window", "snap",   {}),
+    (r"^(minimize everything|minimise everything|show desktop|close this window|close window|next window)$", "window", "manage", {}),
+    (r"^(next|previous)\s+(virtual\s+)?desktop$",                                  "window", "desktop", {}),
+    (r"^(new tab|close tab|reopen tab|next tab|previous tab|refresh page|reload page|go back|go forward|scroll down|scroll up|scroll to top|scroll to bottom|page down|page up|zoom in|zoom out)$", "window", "nav", {}),
+    (r"^(pause media|resume media|play pause|next track|previous track)$",        "window", "media",  {}),
+    (r"^(lock my pc|lock pc|lock screen|lock computer|sleep my pc|sleep pc|put pc to sleep|shut down my pc|shutdown my pc|shutdown pc|shut down pc|restart my pc|restart pc|reboot pc|cancel shutdown|empty recycle bin)$", "window", "power", {}),
+    (r"^(kill|terminate|end task|force close)\s+.+",                               "window", "kill",   {}),
+    (r"^(delete|remove)\s+(?:the\s+)?file\b",                                      "files",  "delete", {}),
+    (r"^(mute|unmute)\s+(?!mic|microphone|system\b).+",                            "window", "audio",  {}),
+    (r"^set\s+(?!the\s+|system\s+|my\s+).+?\s+volume\s+to\s+\d+\s*(?:%|percent)?$", "window", "audio",  {}),
 
     # System
     (r"^(what'?s?|what is|tell me) (the )?time\??$|^what time (is it|it is)\??$|^current time\??$", "system", "time", {}),

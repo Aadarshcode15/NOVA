@@ -61,8 +61,53 @@ _state: str = VoiceState.IDLE
 _nova_state: str = NovaState.SLEEP
 _active_until: float = 0.0
 
+_hot_followup_lock = threading.Lock()
+_hot_followup_until: float = 0.0
+_followup_active_flag: bool = False
+
 _cb_lock = threading.RLock()
 _callbacks: dict[str, callable] = {}
+
+
+def open_followup_window(secs: float | None = None) -> None:
+    """Keep an 8s hot follow-up window open after spoken replies/questions."""
+    global _hot_followup_until, _followup_active_flag
+    try:
+        dur = float(secs if secs is not None else user_config.get("voice.followup_window_secs", 8))
+    except Exception:
+        dur = 8.0
+    if dur <= 0:
+        return
+    with _hot_followup_lock:
+        _hot_followup_until = max(_hot_followup_until, time.time() + dur)
+        changed = not _followup_active_flag
+        _followup_active_flag = True
+    if changed:
+        _fire("followup_state", True)
+
+
+def clear_followup_window() -> None:
+    global _hot_followup_until, _followup_active_flag
+    with _hot_followup_lock:
+        _hot_followup_until = 0.0
+        changed = _followup_active_flag
+        _followup_active_flag = False
+    if changed:
+        _fire("followup_state", False)
+
+
+def is_followup_active() -> bool:
+    global _followup_active_flag
+    now = time.time()
+    expired_fire = False
+    with _hot_followup_lock:
+        active = now < _hot_followup_until
+        if not active and _followup_active_flag:
+            _followup_active_flag = False
+            expired_fire = True
+    if expired_fire:
+        _fire("followup_state", False)
+    return active
 
 
 def get_state() -> str:
@@ -145,6 +190,11 @@ def _wake_up(silent: bool = False) -> None:
     _reset_activity_timer()
     set_state(VoiceState.LISTENING)
     _fire("nova_state", NovaState.ACTIVE)
+    try:
+        from core.earcons import play_earcon
+        play_earcon("wake")
+    except Exception:
+        pass
     if not silent:
         asst = get_assistant()
         speak("Neural Operative Voice Assistant online. I am ready for your command.", asst)
@@ -153,6 +203,12 @@ def _wake_up(silent: bool = False) -> None:
 
 def _go_to_sleep(reason: str = "command") -> None:
     global _nova_state
+    clear_followup_window()
+    try:
+        from actions.dictation import stop_dictation
+        stop_dictation(announce=False)
+    except Exception:
+        pass
     _nova_state = NovaState.SLEEP
     set_state(VoiceState.SLEEPING)
     _fire("nova_state", NovaState.SLEEP)
@@ -245,7 +301,37 @@ _tts_queue: _queue.Queue = _queue.Queue()
 _tts_thread: threading.Thread | None = None
 _tts_abort = threading.Event()
 _tts_last_ended_at: float = 0.0
-_TTS_POST_BUFFER: float = 0.75
+_tts_output_rms: float = 0.0
+_TTS_POST_BUFFER: float = 0.18
+
+_active_tts_turn_id: str | None = None
+_aborted_turns_lock = threading.Lock()
+_aborted_turn_ids: deque[str] = deque(maxlen=16)
+_global_abort_until: float = 0.0
+
+
+def is_turn_aborted(turn_id: str | None = None) -> bool:
+    """True when the given turn (or active stream) was interrupted by user speech/stop."""
+    with _aborted_turns_lock:
+        if turn_id and turn_id in _aborted_turn_ids:
+            return True
+        if time.time() < _global_abort_until:
+            return True
+    return False
+
+
+def clear_abort_for_new_turn() -> None:
+    """Reset short global abort window when a fresh user command starts."""
+    global _global_abort_until
+    with _aborted_turns_lock:
+        _global_abort_until = 0.0
+    _tts_abort.clear()
+
+
+def should_barge_in(mic_rms: float, tts_rms: float, active_thresh: float) -> bool:
+    """Detect user speech over playback cleanly at normal laptop mic volume."""
+    barge_thresh = max(0.020, active_thresh * 1.15)
+    return mic_rms >= barge_thresh
 
 # Recent spoken phrases for self-echo text suppression
 _recent_spoken_lock = threading.Lock()
@@ -299,6 +385,8 @@ def _play_samples_with_meter(samples: np.ndarray, sr_rate: int) -> None:
         wf.setframerate(sr_rate)
         wf.writeframes(pcm.tobytes())
     buf.seek(0)
+    if _tts_abort.is_set():
+        return
 
     pygame.mixer.music.load(buf, "wav")
     pygame.mixer.music.play()
@@ -306,6 +394,7 @@ def _play_samples_with_meter(samples: np.ndarray, sr_rate: int) -> None:
     total_samples = len(samples)
 
     while pygame.mixer.music.get_busy():
+        global _tts_output_rms
         if _tts_abort.is_set():
             pygame.mixer.music.stop()
             break
@@ -313,9 +402,11 @@ def _play_samples_with_meter(samples: np.ndarray, sr_rate: int) -> None:
         if 0 <= pos < total_samples:
             window = samples[pos:pos + int(sr_rate * 0.04)]
             rms = float(np.sqrt(np.mean(np.square(window)))) if len(window) else 0.0
+            _tts_output_rms = rms
             _fire("audio_level", min(1.0, rms * 3.8))
         time.sleep(0.035)
 
+    _tts_output_rms = 0.0
     _fire("audio_level", 0.0)
     try:
         pygame.mixer.music.unload()
@@ -381,19 +472,20 @@ def _speak_edge(text: str, voice: str) -> None:
 
 
 def _tts_worker() -> None:
-    global _tts_last_ended_at
+    global _tts_last_ended_at, _active_tts_turn_id
     while True:
         try:
             text, asst, turn_id = _tts_queue.get(timeout=1.0)
         except _queue.Empty:
             continue
 
-        if _tts_abort.is_set():
+        if _tts_abort.is_set() or is_turn_aborted(turn_id):
             _tts_queue.task_done()
             if _tts_queue.empty():
                 _tts_abort.clear()
             continue
 
+        _active_tts_turn_id = turn_id
         kokoro_v, edge_v = get_voice_ids(asst)
         who = NOVA_NAME if asst == "nova" else SORA_NAME
         log.info(f"[{who}] {text}")
@@ -410,7 +502,9 @@ def _tts_worker() -> None:
         except Exception as e:
             log.error(f"[TTS Worker Error] {e}")
         finally:
-            _tts_last_ended_at = time.time()
+            aborted = _tts_abort.is_set() or is_turn_aborted(turn_id)
+            _active_tts_turn_id = None
+            _tts_last_ended_at = 0.0 if aborted else time.time()
             _tts_queue.task_done()
             if _tts_queue.empty():
                 _tts_abort.clear()
@@ -419,6 +513,8 @@ def _tts_worker() -> None:
                     else (VoiceState.LISTENING if _nova_state == NovaState.ACTIVE else VoiceState.SLEEPING)
                 )
                 set_state(target)
+                if not aborted and not _muted and _audio_loop_running:
+                    open_followup_window()
 
 
 def _start_tts_worker() -> None:
@@ -431,8 +527,15 @@ def _start_tts_worker() -> None:
 
 
 def stop_speaking() -> None:
-    """Immediately interrupt TTS playback and drain queued speech."""
+    """Immediately interrupt TTS playback, drain queued speech, and cancel active turn stream."""
+    global _tts_output_rms, _tts_last_ended_at, _global_abort_until
+    with _aborted_turns_lock:
+        if _active_tts_turn_id:
+            _aborted_turn_ids.append(_active_tts_turn_id)
+        _global_abort_until = time.time() + 1.5
     _tts_abort.set()
+    _tts_output_rms = 0.0
+    _tts_last_ended_at = 0.0
     try:
         pygame.mixer.music.stop()
     except Exception:
@@ -515,6 +618,8 @@ def speak_tts_chunk(text: str, assistant: str | None = None, turn_id: str | None
     """Queue a chunk for TTS playback without emitting another UI chat bubble."""
     if not text or not text.strip():
         return
+    if is_turn_aborted(turn_id):
+        return
     _start_tts_worker()
     _tts_abort.clear()
     asst = (assistant or get_assistant()).lower()
@@ -536,6 +641,11 @@ def speak(text: str, assistant: str | None = None) -> None:
         return
 
     ctx = get_reply_context()
+    if ctx and ctx.capture is not None:
+        ctx.capture.append(text.strip())
+        ctx.emitted = True
+        return
+
     asst = (assistant or (ctx.assistant if ctx else get_assistant())).lower()
     source = ctx.source if ctx else "voice"
     turn_id = ctx.turn_id if ctx else None
@@ -544,7 +654,7 @@ def speak(text: str, assistant: str | None = None) -> None:
     cleaned = _strip_preamble(text) if should_speak else text.strip()
     emit_response(asst, cleaned, source=source, engine=(ctx.engine if ctx else ""), turn_id=turn_id)
 
-    if should_speak:
+    if should_speak and not is_turn_aborted(turn_id):
         tts_text = cleaned
         if len(tts_text) > _MAX_TTS_CHARS:
             tts_text = tts_text[:_MAX_TTS_CHARS].rsplit(" ", 1)[0] + "."
@@ -676,41 +786,130 @@ def _correct_mishears(text: str) -> str:
 def _open_input_stream(device_idx: int | None, block_q: _queue.Queue):
     import sounddevice as sd
 
-    def _callback(indata, frames, time_info, status):
-        try:
-            block_q.put_nowait(bytes(indata))
-        except _queue.Full:
+    def _make_callback(native_sr: int):
+        def _callback(indata, frames, time_info, status):
+            raw_bytes = bytes(indata)
+            if native_sr != SAMPLE_RATE and len(raw_bytes) >= 2:
+                arr = np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32)
+                target_len = max(1, int(round(len(arr) * (SAMPLE_RATE / native_sr))))
+                xp = np.linspace(0.0, 1.0, len(arr), endpoint=False)
+                x_new = np.linspace(0.0, 1.0, target_len, endpoint=False)
+                raw_bytes = np.interp(x_new, xp, arr).astype(np.int16).tobytes()
             try:
-                block_q.get_nowait()
-                block_q.put_nowait(bytes(indata))
-            except Exception:
-                pass
+                block_q.put_nowait(raw_bytes)
+            except _queue.Full:
+                try:
+                    block_q.get_nowait()
+                    block_q.put_nowait(raw_bytes)
+                except Exception:
+                    pass
+        return _callback
+
+    def _try_open(idx: int | None):
+        try:
+            st = sd.RawInputStream(
+                samplerate=SAMPLE_RATE,
+                blocksize=512,       # 32ms frames at 16 kHz
+                channels=1,
+                dtype="int16",
+                device=idx,
+                callback=_make_callback(SAMPLE_RATE),
+            )
+            st.start()
+            return st
+        except Exception:
+            if idx is None:
+                raise
+            dev_info = sd.query_devices(idx)
+            native_sr = int(round(float(dev_info.get("default_samplerate") or SAMPLE_RATE)))
+            if native_sr == SAMPLE_RATE or native_sr <= 0:
+                raise
+            native_block = max(256, int(round(native_sr * 0.032)))
+            st = sd.RawInputStream(
+                samplerate=native_sr,
+                blocksize=native_block,
+                channels=1,
+                dtype="int16",
+                device=idx,
+                callback=_make_callback(native_sr),
+            )
+            st.start()
+            log.info(f"[Voice] Opened device {idx} at native {native_sr} Hz -> 16 kHz resample")
+            return st
 
     try:
-        stream = sd.RawInputStream(
-            samplerate=SAMPLE_RATE,
-            blocksize=512,       # 32ms frames
-            channels=1,
-            dtype="int16",
-            device=device_idx,
-            callback=_callback,
-        )
-        stream.start()
-        return stream
+        return _try_open(device_idx)
     except Exception as e:
         if device_idx is not None:
             log.error(f"[Voice] Mic index {device_idx} failed ({e}); falling back to default.")
-            stream = sd.RawInputStream(
-                samplerate=SAMPLE_RATE,
-                blocksize=512,
-                channels=1,
-                dtype="int16",
-                device=None,
-                callback=_callback,
-            )
-            stream.start()
-            return stream
+            return _try_open(None)
         raise
+
+
+def _probe_device_nonzero(dev_idx: int, duration: float = 0.28) -> bool:
+    """Open a candidate audio input briefly to see if it yields non-zero signal."""
+    probe_q: _queue.Queue[bytes] = _queue.Queue(maxsize=32)
+    st = None
+    try:
+        st = _open_input_stream(dev_idx, probe_q)
+        deadline = time.time() + duration
+        while time.time() < deadline:
+            try:
+                raw = probe_q.get(timeout=0.08)
+                arr = np.frombuffer(raw, dtype=np.int16)
+                if arr.size and int(np.max(np.abs(arr))) > 0:
+                    return True
+            except _queue.Empty:
+                pass
+    except Exception:
+        pass
+    finally:
+        if st is not None:
+            try:
+                st.stop()
+                st.close()
+            except Exception:
+                pass
+    return False
+
+
+def _find_working_input_device(exclude_idx: int | None = None) -> tuple[int, str] | None:
+    """Find an alternative non-loopback Windows mic API (WASAPI/DirectSound) with non-zero audio."""
+    try:
+        import sounddevice as sd
+        devs = sd.query_devices()
+        hostapis = sd.query_hostapis()
+        default_in = sd.default.device[0]
+        default_name = (
+            devs[default_in]["name"].lower()[:18]
+            if isinstance(default_in, int) and 0 <= default_in < len(devs)
+            else ""
+        )
+        candidates: list[tuple[int, int, str]] = []
+        for idx, d in enumerate(devs):
+            if idx == exclude_idx or d.get("max_input_channels", 0) <= 0:
+                continue
+            name = d.get("name", "")
+            low = name.lower()
+            if "stereo mix" in low or "loopback" in low or "pc speaker" in low or "sound mapper" in low:
+                continue
+            api_idx = d.get("hostapi", -1)
+            api_name = hostapis[api_idx]["name"].lower() if 0 <= api_idx < len(hostapis) else ""
+            # Prefer matching mic over WASAPI / DirectSound first
+            prio = 2
+            if default_name and default_name in low:
+                prio = 0 if "wasapi" in api_name else 1
+            elif "wasapi" in api_name or "directsound" in api_name:
+                prio = 1
+            candidates.append((prio, idx, name))
+
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        for _, idx, name in candidates[:6]:
+            if _probe_device_nonzero(idx):
+                return idx, name
+    except Exception as e:
+        log.debug(f"[Voice] Fallback mic probe error: {e}")
+    return None
 
 
 def _drain_queue(q: _queue.Queue) -> None:
@@ -765,6 +964,8 @@ def audio_loop() -> None:
 
     # Ring buffer retains ~380ms pre-speech so wake words / first syllables aren't clipped
     pre_roll: deque[np.ndarray] = deque(maxlen=12)
+    barge_frames: deque[np.ndarray] = deque(maxlen=28)
+    barge_hits: deque[int] = deque(maxlen=6)
     recording = False
     recorded_frames: list[np.ndarray] = []
     rec_start_t = 0.0
@@ -774,6 +975,8 @@ def audio_loop() -> None:
     _last_routed_text = ""
     _last_routed_time = 0.0
     _DEDUP_WINDOW = 6.0
+    zero_streak = 0
+    silence_warned = False
 
     try:
         while _audio_loop_running:
@@ -792,8 +995,10 @@ def audio_loop() -> None:
                 except Exception as e:
                     log.error(f"[Voice] Stream reopen failed: {e}")
 
-            # Auto-sleep check when active and idle
-            if _nova_state == NovaState.ACTIVE and not recording:
+            followup_now = is_followup_active()
+
+            # Auto-sleep check when active and idle (paused during hot follow-up)
+            if _nova_state == NovaState.ACTIVE and not recording and not followup_now:
                 if _active_until - time.time() <= 0:
                     _go_to_sleep(reason="timeout")
                     continue
@@ -801,21 +1006,53 @@ def audio_loop() -> None:
             # Mute gate
             if _muted:
                 _drain_queue(block_q)
+                barge_frames.clear()
+                barge_hits.clear()
                 recording = False
                 recorded_frames.clear()
                 pre_roll.clear()
                 time.sleep(0.08)
                 continue
 
-            # Echo guard: drop frames while TTS is speaking + post-buffer tail
+            # Echo guard with acoustic voice barge-in detection during TTS playback
+            # Never hijack an active recording already started by barge-in or PTT
             now = time.time()
             tts_active = (
                 not _tts_queue.empty()
                 or _state == VoiceState.SPEAKING
                 or (now - _tts_last_ended_at) < _TTS_POST_BUFFER
             )
-            if tts_active and not _ptt_event.is_set():
+            active_thresh = max(_user_rms_threshold, ambient_rms * 2.4, 0.014)
+            if tts_active and not _ptt_event.is_set() and not recording:
                 _was_speaking = True
+                if bool(user_config.get("voice.barge_in_enabled", True)):
+                    try:
+                        raw_b = block_q.get(timeout=0.05)
+                    except _queue.Empty:
+                        continue
+                    pcm_b = np.frombuffer(raw_b, dtype=np.int16)
+                    f32_b = pcm_b.astype(np.float32) / 32768.0
+                    mic_b = float(np.sqrt(np.mean(np.square(f32_b)))) if len(f32_b) else 0.0
+                    barge_frames.append(pcm_b)
+                    barge_hits.append(1 if should_barge_in(mic_b, _tts_output_rms, active_thresh) else 0)
+                    if sum(barge_hits) >= 3:
+                        log.info(
+                            f"[Voice] Barge-in detected (mic_rms={mic_b:.3f}, "
+                            f"thresh={max(0.020, active_thresh * 1.15):.3f}) -> interrupting TTS"
+                        )
+                        stop_speaking()
+                        _was_speaking = False
+                        barge_hits.clear()
+                        recording = True
+                        recorded_frames = list(barge_frames)
+                        barge_frames.clear()
+                        rec_start_t = now
+                        last_voice_t = now
+                        if _nova_state != NovaState.ACTIVE:
+                            _wake_up(silent=True)
+                        else:
+                            set_state(VoiceState.LISTENING)
+                    continue
                 _drain_queue(block_q)
                 recording = False
                 recorded_frames.clear()
@@ -823,8 +1060,14 @@ def audio_loop() -> None:
                 time.sleep(0.05)
                 continue
 
-            if _was_speaking:
-                _drain_queue(block_q)
+            if _was_speaking and not recording:
+                if sum(barge_hits) >= 1 and barge_frames:
+                    # Preserve onset of speech started at the end of TTS playback
+                    pre_roll.extend(list(barge_frames)[-12:])
+                else:
+                    _drain_queue(block_q)
+                barge_frames.clear()
+                barge_hits.clear()
                 _was_speaking = False
                 if _nova_state == NovaState.ACTIVE and _state != VoiceState.LISTENING:
                     set_state(VoiceState.LISTENING)
@@ -837,16 +1080,53 @@ def audio_loop() -> None:
                 continue
 
             pcm_i16 = np.frombuffer(raw, dtype=np.int16)
+            max_abs = int(np.max(np.abs(pcm_i16))) if pcm_i16.size else 0
+            if max_abs == 0:
+                zero_streak += 1
+                if zero_streak == 160:  # ~5.1s continuous exact digital zeros
+                    log.warning("[Voice] Input stream delivering continuous digital silence (0.0000 RMS); probing fallback mics...")
+                    alt = _find_working_input_device(exclude_idx=selected_idx) if selected_idx is None else None
+                    if alt:
+                        alt_idx, alt_name = alt
+                        try:
+                            if stream:
+                                stream.stop()
+                                stream.close()
+                        except Exception:
+                            pass
+                        _drain_queue(block_q)
+                        try:
+                            stream = _open_input_stream(alt_idx, block_q)
+                            selected_idx = alt_idx
+                            zero_streak = 0
+                            silence_warned = False
+                            log.info(f"[Voice] Recovered audio on alternate device [{alt_idx}] {alt_name}")
+                            emit_response("sys", f"Switched microphone stream to [{alt_idx}] {alt_name}.")
+                            continue
+                        except Exception as e:
+                            log.error(f"[Voice] Fallback mic open failed: {e}")
+                    if not silence_warned:
+                        silence_warned = True
+                        emit_response(
+                            "sys",
+                            "Microphone input is silent (0.0000 RMS). Check your laptop's physical Mic Mute key / Windows Sound Privacy, "
+                            "or pick an active mic in Settings -> Voice & Audio.",
+                        )
+            else:
+                zero_streak = 0
+                silence_warned = False
+
             samples_f32 = pcm_i16.astype(np.float32) / 32768.0
             rms = float(np.sqrt(np.mean(np.square(samples_f32)))) if len(samples_f32) else 0.0
 
             # Stream live microphone meter to UI when not speaking
             _fire("audio_level", min(1.0, rms * 8.0))
 
+            followup_now = is_followup_active()
             is_active = (_nova_state == NovaState.ACTIVE)
+            listen_active = is_active or followup_now
             sleep_thresh = max(0.011, min(ambient_rms * 2.2, 0.025))
-            active_thresh = max(_user_rms_threshold, ambient_rms * 2.4, 0.014)
-            thresh = active_thresh if is_active else sleep_thresh
+            thresh = active_thresh if listen_active else sleep_thresh
 
             ptt_forced = _ptt_event.is_set()
             if ptt_forced and not recording:
@@ -870,8 +1150,22 @@ def audio_loop() -> None:
                 if rms >= thresh * 0.78:
                     last_voice_t = now
 
-                pause_limit = 0.80 if is_active else 0.55
-                max_len = 10.0 if is_active else 4.0
+                try:
+                    from actions.dictation import is_dictating
+                    dictating_now = is_dictating()
+                except Exception:
+                    dictating_now = False
+                try:
+                    from core.confirm import has_pending
+                    confirming_now = has_pending()
+                except Exception:
+                    confirming_now = False
+
+                pause_limit = (
+                    0.55 if confirming_now
+                    else (0.62 if followup_now and not dictating_now else (0.85 if is_active else 0.55))
+                )
+                max_len = 18.0 if dictating_now else (10.0 if listen_active else 4.0)
                 elapsed = now - rec_start_t
                 silence = now - last_voice_t
 
@@ -886,12 +1180,22 @@ def audio_loop() -> None:
                     if len(utterance) < int(SAMPLE_RATE * 0.35):
                         continue
 
-                    if not is_active:
-                        _process_sleep_utterance(utterance)
-                    else:
-                        _last_routed_text, _last_routed_time = _process_active_utterance(
-                            utterance, _last_routed_text, _last_routed_time, _DEDUP_WINDOW
-                        )
+                    try:
+                        if not listen_active:
+                            _process_sleep_utterance(utterance)
+                        else:
+                            if not is_active and followup_now:
+                                _wake_up(silent=True)
+                            _last_routed_text, _last_routed_time = _process_active_utterance(
+                                utterance, _last_routed_text, _last_routed_time, _DEDUP_WINDOW, in_followup=followup_now
+                            )
+                    except Exception:
+                        import traceback
+                        log.error(f"[Voice] Utterance processing error:\n{traceback.format_exc()}")
+                        set_state(VoiceState.LISTENING if _nova_state == NovaState.ACTIVE else VoiceState.SLEEPING)
+    except Exception:
+        import traceback
+        log.error(f"[Voice] Audio loop fatal error:\n{traceback.format_exc()}")
     finally:
         try:
             if stream:
@@ -922,6 +1226,7 @@ def _process_active_utterance(
     last_routed_text: str,
     last_routed_time: float,
     dedup_window: float,
+    in_followup: bool = False,
 ) -> tuple[str, float]:
     set_state(VoiceState.THINKING)
     turn_id = perf.start_turn(source="voice")
@@ -1003,10 +1308,28 @@ def _process_active_utterance(
     words = cl.split()
     known_single = {
         "nova", "sora", "time", "date", "news", "weather", "battery", "help",
-        "stop", "yes", "no", "ok", "okay", "sure", "pause", "resume", "next",
+        "stop", "wait", "hold", "quiet", "silence", "enough", "hush",
+        "yes", "no", "ok", "okay", "sure", "pause", "resume", "next",
         "briefing", "calendar", "emails", "schedule", "mute", "unmute",
+        "send", "submit", "confirm", "cancel", "abort", "proceed", "undo", "dictate",
     }
-    if len(words) == 1 and words[0].rstrip(".,!?") not in known_single:
+    try:
+        from actions.dictation import is_dictating
+        in_dictation = is_dictating()
+    except Exception:
+        in_dictation = False
+    try:
+        from core.confirm import has_pending
+        has_confirm = has_pending()
+    except Exception:
+        has_confirm = False
+    if (
+        not in_dictation
+        and not in_followup
+        and not has_confirm
+        and len(words) == 1
+        and words[0].rstrip(".,!?") not in known_single
+    ):
         log.debug(f"[Voice] Noise ignored: {command}")
         perf.end_turn(turn_id=turn_id)
         set_state(VoiceState.LISTENING)

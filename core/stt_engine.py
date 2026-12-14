@@ -8,6 +8,7 @@ from collections import Counter
 import io
 import re
 import threading
+import time
 import wave
 import numpy as np
 import speech_recognition as sr
@@ -157,12 +158,18 @@ def _is_repetitive(text: str) -> bool:
 
 # ── Groq hosted Whisper (primary, online, zero disk I/O) ─────
 
+_groq_cooldown_until: float = 0.0
+
+
 def _transcribe_groq(audio: sr.AudioData | np.ndarray) -> str:
+    global _groq_cooldown_until
     if not GROQ_API_KEY:
+        return ""
+    if time.time() < _groq_cooldown_until:
         return ""
 
     wav_bytes = _to_wav_bytes(audio)
-    if len(wav_bytes) < 22400:   # < ~0.7s PCM
+    if len(wav_bytes) < 14400:   # < ~0.45s PCM
         return ""
 
     try:
@@ -189,8 +196,13 @@ def _transcribe_groq(audio: sr.AudioData | np.ndarray) -> str:
 
         words = text.split()
         if len(words) < 2:
-            # Allow recognized 1-word commands ("nova", "sora", "mute", "unmute", "pause", "next", "stop")
-            if normalised not in {"nova", "sora", "mute", "unmute", "pause", "resume", "next", "stop", "weather", "time", "date", "battery", "help", "briefing"}:
+            # Allow recognized 1-word commands ("nova", "send", "confirm", "cancel", etc.)
+            if normalised not in {
+                "nova", "sora", "mute", "unmute", "pause", "resume", "next", "stop",
+                "wait", "hold", "quiet", "silence", "enough", "hush", "first", "second", "third",
+                "weather", "time", "date", "battery", "help", "briefing",
+                "send", "submit", "confirm", "cancel", "abort", "yes", "no", "undo", "dictate",
+            }:
                 log.debug(f"[STT] Groq: too short ({len(words)} words) '{text}'")
                 return ""
         if len(words) > 25:
@@ -217,7 +229,8 @@ def _transcribe_groq(audio: sr.AudioData | np.ndarray) -> str:
         elif "429" in err or "rate_limit" in err.lower():
             wait_match = re.search(r"Please try again in ([\d.]+)s", err)
             wait = float(wait_match.group(1)) if wait_match else 30.0
-            log.warning(f"[STT] Groq rate limited — retry in {wait:.0f}s")
+            _groq_cooldown_until = time.time() + max(2.0, wait)
+            log.warning(f"[STT] Groq rate limited — using local Whisper for {wait:.0f}s")
         elif "401" in err or "authentication" in err.lower():
             log.error("[STT] Groq API key invalid — check GROQ_API_KEY in .env")
         elif "503" in err or "502" in err or "unavailable" in err.lower():
@@ -246,16 +259,16 @@ def transcribe(audio: sr.AudioData | np.ndarray) -> str:
         return ""
 
     try:
-        if len(audio_np) < 8000:
+        if len(audio_np) < 6400:
             return ""
 
         with _model_lock:
             segments, _ = _model.transcribe(
                 audio_np,
                 language="en",
-                beam_size=5,
+                beam_size=2,
                 vad_filter=True,
-                vad_parameters=dict(min_silence_duration_ms=400, speech_pad_ms=300),
+                vad_parameters=dict(min_silence_duration_ms=300, speech_pad_ms=250),
                 condition_on_previous_text=False,
                 temperature=0.0,
                 initial_prompt=_NOVA_PROMPT,
@@ -264,7 +277,7 @@ def transcribe(audio: sr.AudioData | np.ndarray) -> str:
         parts = [
             seg.text.strip()
             for seg in segments
-            if seg.avg_logprob >= -0.8 and seg.no_speech_prob <= 0.7
+            if seg.avg_logprob >= -1.0 and seg.no_speech_prob <= 0.80
         ]
         text = " ".join(parts).strip()
 
@@ -275,6 +288,8 @@ def transcribe(audio: sr.AudioData | np.ndarray) -> str:
 
         if text:
             log.info(f"[STT] Local ✓ '{text}'")
+        else:
+            log.debug(f"[STT] Local empty (samples={len(audio_np)}, rms={rms:.4f})")
         return text
 
     except Exception as e:

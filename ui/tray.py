@@ -111,6 +111,14 @@ class NovaTray:
         ptt_action.triggered.connect(self._trigger_ptt)
         menu.addAction(ptt_action)
 
+        hud_action = QAction("Toggle Mini HUD")
+        hud_action.triggered.connect(self._toggle_hud)
+        menu.addAction(hud_action)
+
+        dictate_action = QAction("Toggle Dictation Mode")
+        dictate_action.triggered.connect(self._toggle_dictation)
+        menu.addAction(dictate_action)
+
         menu.addSeparator()
         self._mic_action = QAction("Microphone: Active")
         self._mic_action.triggered.connect(self._toggle_mic)
@@ -166,6 +174,16 @@ class NovaTray:
         self._flyout.hide()
         from core.voice import trigger_ptt
         trigger_ptt()
+
+    def _toggle_hud(self) -> None:
+        self._flyout.hide()
+        if hasattr(self.window, "_toggle_hud"):
+            self.window._toggle_hud()
+
+    def _toggle_dictation(self) -> None:
+        self._flyout.hide()
+        if hasattr(self.window, "_toggle_dictation"):
+            self.window._toggle_dictation()
 
     def _toggle_mic(self) -> None:
         self.window._on_mute()
