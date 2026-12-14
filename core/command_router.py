@@ -126,6 +126,14 @@ def _macros():
     from actions.macros import handle_macro
     return handle_macro
 
+def _focus():
+    from actions.focus import handle_focus
+    return handle_focus
+
+def _meeting():
+    from memory.proactive import handle_meeting_command
+    return handle_meeting_command
+
 
 # ── Fast built-in handlers ─────────────────────────────────
 
@@ -363,6 +371,8 @@ def route(
             if _handle_settings(command):     _finalize_silent_turn(ctx, command); return
             if _handle_history_search(command): _finalize_silent_turn(ctx, command); return
             if _handle_perf_stats(c):         _finalize_silent_turn(ctx, command); return
+            if _meeting()(command):           _finalize_silent_turn(ctx, command); return
+            if _focus()(command):             _finalize_silent_turn(ctx, command); return
             if _dictation()(command):         _finalize_silent_turn(ctx, command); return
             if _window()(command):            _finalize_silent_turn(ctx, command); return
             if _clipboard()(command):         _finalize_silent_turn(ctx, command); return
@@ -388,6 +398,7 @@ def route(
                     "whatsapp":  lambda: _whatsapp()(command),
                     "system":    lambda: _sys()(c),
                     "window":    lambda: _window()(command),
+                    "focus":     lambda: _focus()(command),
                     "dictation": lambda: _dictation()(command),
                     "youtube":   lambda: _youtube()(command),
                     "files":     lambda: _files()(command),

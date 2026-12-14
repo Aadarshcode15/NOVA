@@ -74,6 +74,11 @@ class FloatingHUD(QWidget):
             f"color:{PALETTE['text_primary']}; font-size:11px; font-weight:800; letter-spacing:1px;"
         )
         top.addWidget(self._state_lbl)
+
+        self._focus_pill = QLabel("")
+        self._focus_pill.setVisible(False)
+        top.addWidget(self._focus_pill)
+
         top.addStretch()
 
         self._stop_btn = self._hud_icon_btn("stop", PALETTE["warning"], "Stop speaking")
@@ -235,6 +240,23 @@ class FloatingHUD(QWidget):
     def set_followup_state(self, active: bool) -> None:
         self._followup = bool(active)
         self._refresh_header()
+
+    def set_focus_state(self, st: dict) -> None:
+        status = str((st or {}).get("status", "idle")).lower()
+        rem = int((st or {}).get("remaining_secs", 0) or 0)
+        if status == "idle" or rem <= 0:
+            self._focus_pill.setVisible(False)
+            return
+        mins, secs = rem // 60, rem % 60
+        prefix = "BRK" if status == "break" else ("PAU" if status == "paused" else "FOC")
+        color = PALETTE["success"] if status == "break" else (PALETTE["warning"] if status == "paused" else accent_for(self._assistant))
+        self._focus_pill.setText(f"{prefix} {mins:02d}:{secs:02d}")
+        self._focus_pill.setStyleSheet(
+            f"background-color:{rgba(color, 0.14)}; border:1px solid {rgba(color, 0.48)}; "
+            f"border-radius:5px; color:{color}; font-family:'Cascadia Mono','Consolas',monospace; "
+            f"font-size:10px; font-weight:700; padding:1px 6px;"
+        )
+        self._focus_pill.setVisible(True)
 
     def set_dictation_state(self, active: bool, window_title: str = "") -> None:
         self._dictating = active

@@ -48,7 +48,8 @@ _ACTION_CLAUSES = (
     "spotify", "music", "song", "tab", "scroll", "desktop",
     "search", "remember", "memory", "whatsapp", "message ", "file", "folder",
     "delete ", "shutdown", "shut down", "restart", "lock my pc", "recycle bin",
-    "routine", "macro",
+    "routine", "macro", "focus session", "pomodoro", "join meeting", "explain this error",
+    "copy text from",
 )
 _SINGLE_COMMAND_PREFIXES = (
     "type ", "type this", "dictate ", "record ", "remember ",
@@ -186,6 +187,21 @@ def _tool_dictation(command: str) -> str:
     return _exec_handler(handle_dictation_command, command)
 
 
+def _tool_focus(command: str) -> str:
+    from actions.focus import handle_focus
+    return _exec_handler(handle_focus, command)
+
+
+def _tool_vision(command: str) -> str:
+    from actions.screen_vision import handle_vision
+    return _exec_handler(handle_vision, command)
+
+
+def _tool_meeting(command: str) -> str:
+    from memory.proactive import handle_meeting_command
+    return _exec_handler(handle_meeting_command, command)
+
+
 # ── Unified Tool Specifications ────────────────────────────
 
 _TOOL_SPECS: list[tuple[str, str, Callable[[str], str]]] = [
@@ -268,6 +284,21 @@ _TOOL_SPECS: list[tuple[str, str, Callable[[str], str]]] = [
         "dictation_action",
         "Start hands-free dictation mode or type text into focused apps ('dictation mode', 'type hello and send').",
         _tool_dictation,
+    ),
+    (
+        "focus_action",
+        "Start, pause, resume, check, or stop a Pomodoro focus/break timer ('start a 25-minute focus session', 'stop focus').",
+        _tool_focus,
+    ),
+    (
+        "vision_action",
+        "Analyze active foreground window, explain errors on screen, summarize what is displayed, or OCR text to clipboard.",
+        _tool_vision,
+    ),
+    (
+        "meeting_action",
+        "Open and join the user's imminent or active Google Meet / Zoom / Teams calendar meeting link ('join meeting').",
+        _tool_meeting,
     ),
 ]
 

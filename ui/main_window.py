@@ -142,6 +142,9 @@ class NovaWindow(QMainWindow):
     sig_confirm_request = pyqtSignal(dict)
     sig_confirm_cleared = pyqtSignal(dict)
     sig_followup_state  = pyqtSignal(bool)
+    sig_focus_state     = pyqtSignal(dict)
+    sig_meeting_alert   = pyqtSignal(dict)
+    sig_clipboard_ring  = pyqtSignal(list)
 
     def __init__(self):
         super().__init__()
@@ -153,6 +156,7 @@ class NovaWindow(QMainWindow):
         self._hud = None
         self._hud_manual: bool | None = None
         self._dictating = False
+        self._focus_active = False
         self._active_confirm_id = ""
         self._msg_count = 0
         self._orb_compact = False
@@ -712,6 +716,7 @@ class NovaWindow(QMainWindow):
             else:
                 should_show = bool(
                     self._dictating
+                    or self._focus_active
                     or self._active_confirm_id
                     or self._current_voice_state in (VoiceState.LISTENING, VoiceState.THINKING, VoiceState.SPEAKING)
                 )
@@ -760,19 +765,25 @@ class NovaWindow(QMainWindow):
         self.sig_confirm_request.connect(self._on_confirm_request)
         self.sig_confirm_cleared.connect(self._on_confirm_cleared)
         self.sig_followup_state.connect(self._on_followup_state)
+        self.sig_focus_state.connect(self._on_focus_state)
+        self.sig_meeting_alert.connect(self._on_meeting_alert)
+        self.sig_clipboard_ring.connect(self._on_clipboard_ring)
 
     def _register_voice_callbacks(self) -> None:
-        voice_on("state_change",    lambda s: self.sig_state.emit(s))
-        voice_on("transcript",      lambda d: self.sig_transcript.emit(d))
-        voice_on("response",        lambda d: self.sig_response.emit(d))
-        voice_on("nova_state",      lambda s: self.sig_nova_mode.emit(s))
-        voice_on("audio_level",     lambda lvl: self.sig_audio_level.emit(lvl))
-        voice_on("open_settings",   lambda _=None: self.sig_open_settings.emit())
-        voice_on("shutdown",        lambda _=None: self.sig_shutdown.emit())
-        voice_on("dictation_state", lambda d: self.sig_dictation_state.emit(d))
-        voice_on("confirm_request", lambda d: self.sig_confirm_request.emit(d))
-        voice_on("confirm_cleared", lambda d: self.sig_confirm_cleared.emit(d))
-        voice_on("followup_state",  lambda a: self.sig_followup_state.emit(bool(a)))
+        voice_on("state_change",      lambda s: self.sig_state.emit(s))
+        voice_on("transcript",        lambda d: self.sig_transcript.emit(d))
+        voice_on("response",          lambda d: self.sig_response.emit(d))
+        voice_on("nova_state",        lambda s: self.sig_nova_mode.emit(s))
+        voice_on("audio_level",       lambda lvl: self.sig_audio_level.emit(lvl))
+        voice_on("open_settings",     lambda _=None: self.sig_open_settings.emit())
+        voice_on("shutdown",          lambda _=None: self.sig_shutdown.emit())
+        voice_on("dictation_state",   lambda d: self.sig_dictation_state.emit(d))
+        voice_on("confirm_request",   lambda d: self.sig_confirm_request.emit(d))
+        voice_on("confirm_cleared",   lambda d: self.sig_confirm_cleared.emit(d))
+        voice_on("followup_state",    lambda a: self.sig_followup_state.emit(bool(a)))
+        voice_on("focus_state",       lambda d: self.sig_focus_state.emit(d))
+        voice_on("meeting_alert",     lambda d: self.sig_meeting_alert.emit(d))
+        voice_on("clipboard_history", lambda lst: self.sig_clipboard_ring.emit(list(lst)))
 
     def _start_timers(self) -> None:
         self._clock_timer = QTimer(self)
@@ -935,6 +946,25 @@ class NovaWindow(QMainWindow):
     def _on_followup_state(self, active: bool) -> None:
         if self._hud:
             self._hud.set_followup_state(active)
+
+    def _on_focus_state(self, d: dict) -> None:
+        self._focus_active = str((d or {}).get("status", "idle")).lower() != "idle"
+        if self._hud:
+            self._hud.set_focus_state(d)
+        self._drawer.update_focus_ui(d)
+        self._sync_hud_visibility()
+
+    def _on_meeting_alert(self, d: dict) -> None:
+        summary = d.get("summary", "Calendar Meeting")
+        mins = d.get("minutes", 0)
+        url = d.get("url", "")
+        msg = f"Meeting Radar: '{summary}' starts in {mins}m." + (" Say 'join meeting' to open it." if url else "")
+        self._append_card("sys", msg)
+        if self._tray:
+            self._tray.notify("N.O.V.A Meeting Radar", msg)
+
+    def _on_clipboard_ring(self, _items: list) -> None:
+        self._drawer._refresh_clipboard_ring()
 
     # ── Event Handlers ──────────────────────────────────────
     def _on_audio_level(self, lvl: float) -> None:

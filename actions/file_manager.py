@@ -13,7 +13,8 @@ from core.logger import log
 TRIGGERS = (
     "file", "folder", "directory", "create file", "move file",
     "copy file", "rename file", "read file", "list files",
-    "find file", "open file", "delete file", "remove file",
+    "find file", "find my", "where is my", "search file", "search files",
+    "locate file", "open file", "delete file", "remove file",
     "make folder", "create folder",
 )
 
@@ -142,16 +143,31 @@ def handle_files(command: str) -> bool:
         speak("Which folder? Try desktop, downloads, or documents.")
         return True
 
-    # ── Find file ──
-    if any(k in c for k in ("find file", "find", "search file", "where is")):
+    # ── Find file (FTS5 instant index -> os.walk fallback) ──
+    if any(k in c for k in ("find file", "find my", "find ", "search file", "search files", "locate file", "where is")):
         query_str = c
-        for filler in sorted(["find the file", "find file", "where is the file",
-                               "where is", "find"], key=len, reverse=True):
-            query_str = query_str.replace(filler, "")
-        query_str = query_str.strip()
+        for filler in sorted([
+            "find the file", "find file", "find my", "where is the file",
+            "where is my", "where is", "search files for", "search file for",
+            "search files", "search file", "locate file", "locate my", "locate", "find",
+        ], key=len, reverse=True):
+            query_str = re.sub(rf"\b{re.escape(filler)}\b", "", query_str)
+        query_str = re.sub(r"\s+", " ", query_str).strip(" .,!?")
         if not query_str:
             speak("What file are you looking for?")
             return True
+        try:
+            from core.file_index import search_index
+            fts_hits = search_index(query_str, limit=5)
+            if fts_hits:
+                found_paths = [h["path"] for h in fts_hits]
+                names = ", ".join(Path(p).name for p in found_paths[:3])
+                speak(f"Found {len(found_paths)} instant match{'es' if len(found_paths) > 1 else ''}: {names}.")
+                log.info(f"[FileIndex] Instant hit for {query_str!r} -> {found_paths[0]}")
+                return True
+        except Exception as e:
+            log.debug(f"[Files] FTS5 fallback: {e}")
+
         speak(f"Searching for {query_str}.")
         try:
             home  = Path.home()

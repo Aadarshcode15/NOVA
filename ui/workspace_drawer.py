@@ -23,7 +23,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from ui.styles import PALETTE, accent_for, vector_icon
+from ui.styles import PALETTE, accent_for, rgba, vector_icon
 
 
 class WorkspaceDrawer(QWidget):
@@ -79,11 +79,18 @@ class WorkspaceDrawer(QWidget):
         scroll.setWidget(inner)
         return scroll, lay
 
-    def _clear_layout(self, lay: QVBoxLayout) -> None:
-        while lay.count() > 1:
+    def _clear_box(self, lay: QVBoxLayout, keep_tail: int = 0) -> None:
+        """Detach and hide child widgets immediately so re-renders never leave ghost frames."""
+        while lay.count() > keep_tail:
             item = lay.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+
+    def _clear_layout(self, lay: QVBoxLayout) -> None:
+        self._clear_box(lay, keep_tail=1)
 
     # ── Tab 1: Tasks & Reminders ────────────────────────────
     def _build_tasks_tab(self) -> QWidget:
@@ -91,6 +98,46 @@ class WorkspaceDrawer(QWidget):
         lay = QVBoxLayout(w)
         lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(8)
+
+        # Compact Pomodoro Focus Timer card
+        focus_card = QFrame()
+        focus_card.setObjectName("drawerCard")
+        fc_lay = QVBoxLayout(focus_card)
+        fc_lay.setContentsMargins(9, 8, 9, 8)
+        fc_lay.setSpacing(5)
+        fc_top = QHBoxLayout()
+        fc_hdr = QLabel("FOCUS TIMER")
+        fc_hdr.setObjectName("sectionHeader")
+        self._focus_count_lbl = QLabel("0 today")
+        self._focus_count_lbl.setStyleSheet(f"color:{PALETTE['text_dim']}; font-size:10px;")
+        fc_top.addWidget(fc_hdr)
+        fc_top.addStretch()
+        fc_top.addWidget(self._focus_count_lbl)
+        fc_lay.addLayout(fc_top)
+
+        self._focus_lbl = QLabel("Idle · 25:00 Pomodoro")
+        self._focus_lbl.setStyleSheet(f"color:{PALETTE['text_primary']}; font-family:'Cascadia Mono','Consolas',monospace; font-size:11.5px; font-weight:700;")
+        fc_lay.addWidget(self._focus_lbl)
+
+        fc_btns = QHBoxLayout()
+        fc_btns.setSpacing(5)
+        self._focus_start_b = QPushButton("25m Focus")
+        self._focus_start_b.setObjectName("compactPrimaryBtn")
+        self._focus_start_b.setFixedHeight(26)
+        self._focus_start_b.clicked.connect(self._on_focus_start)
+        self._focus_pause_b = QPushButton("Pause")
+        self._focus_pause_b.setObjectName("compactSecondaryBtn")
+        self._focus_pause_b.setFixedHeight(26)
+        self._focus_pause_b.clicked.connect(self._on_focus_pause_resume)
+        self._focus_stop_b = QPushButton("Stop")
+        self._focus_stop_b.setObjectName("compactDangerBtn")
+        self._focus_stop_b.setFixedHeight(26)
+        self._focus_stop_b.clicked.connect(self._on_focus_stop)
+        fc_btns.addWidget(self._focus_start_b, 1)
+        fc_btns.addWidget(self._focus_pause_b)
+        fc_btns.addWidget(self._focus_stop_b)
+        fc_lay.addLayout(fc_btns)
+        lay.addWidget(focus_card)
 
         # Quick add task
         t_lbl = QLabel("TO-DO LIST")
@@ -141,8 +188,11 @@ class WorkspaceDrawer(QWidget):
         return w
 
     def _refresh_tasks(self) -> None:
+        from actions.focus import get_focus_state
         from actions.todo import get_todos, toggle_todo_item, delete_todo_item
         from actions.reminder import list_reminders, delete_reminder
+
+        self.update_focus_ui(get_focus_state())
 
         self._clear_layout(self._todo_lay)
         todos = get_todos()
@@ -205,6 +255,44 @@ class WorkspaceDrawer(QWidget):
                 row.addLayout(col, 1)
                 row.addWidget(del_r)
                 self._rem_lay.insertWidget(self._rem_lay.count() - 1, card)
+
+    def update_focus_ui(self, st: dict) -> None:
+        status = str((st or {}).get("status", "idle")).lower()
+        rem = int((st or {}).get("remaining_secs", 0) or 0)
+        sessions = int((st or {}).get("sessions_today", 0) or 0)
+        self._focus_count_lbl.setText(f"{sessions} done today")
+        if status == "idle":
+            self._focus_lbl.setText("Idle · 25:00 ready")
+            self._focus_lbl.setStyleSheet(f"color:{PALETTE['text_muted']}; font-family:'Cascadia Mono','Consolas',monospace; font-size:11.5px;")
+            self._focus_pause_b.setText("Pause")
+            self._focus_pause_b.setEnabled(False)
+            self._focus_stop_b.setEnabled(False)
+        else:
+            mins, secs = rem // 60, rem % 60
+            tag = "BREAK" if status == "break" else ("PAUSED" if status == "paused" else "FOCUS")
+            col = PALETTE["success"] if status == "break" else (PALETTE["warning"] if status == "paused" else PALETTE["nova"])
+            self._focus_lbl.setText(f"{tag} · {mins:02d}:{secs:02d}")
+            self._focus_lbl.setStyleSheet(f"color:{col}; font-family:'Cascadia Mono','Consolas',monospace; font-size:12px; font-weight:700;")
+            self._focus_pause_b.setText("Resume" if status == "paused" else "Pause")
+            self._focus_pause_b.setEnabled(True)
+            self._focus_stop_b.setEnabled(True)
+
+    def _on_focus_start(self) -> None:
+        from actions.focus import start_focus
+        self.update_focus_ui(start_focus(25, "Focus (25m)"))
+
+    def _on_focus_pause_resume(self) -> None:
+        from actions.focus import get_focus_state, pause_focus, resume_focus
+        if get_focus_state().get("status") == "paused":
+            resume_focus()
+        else:
+            pause_focus()
+        self.update_focus_ui(get_focus_state())
+
+    def _on_focus_stop(self) -> None:
+        from actions.focus import get_focus_state, stop_focus
+        stop_focus()
+        self.update_focus_ui(get_focus_state())
 
     def _on_add_todo(self) -> None:
         text = self._todo_input.text().strip()
@@ -350,6 +438,33 @@ class WorkspaceDrawer(QWidget):
         fc_lay.addLayout(f_btns)
         lay.addWidget(self._file_card)
 
+        # Opt-in Clipboard History Ring (last 15 copied items)
+        clip_card = QFrame()
+        clip_card.setObjectName("drawerCard")
+        cl_lay = QVBoxLayout(clip_card)
+        cl_lay.setContentsMargins(9, 8, 9, 8)
+        cl_lay.setSpacing(5)
+        cl_top = QHBoxLayout()
+        cl_hdr = QLabel("CLIPBOARD RING")
+        cl_hdr.setObjectName("sectionHeader")
+        cl_clr = QPushButton("Clear")
+        cl_clr.setObjectName("compactSecondaryBtn")
+        cl_clr.setFixedHeight(24)
+        cl_clr.clicked.connect(self._on_clear_clip_ring)
+        cl_top.addWidget(cl_hdr)
+        cl_top.addStretch()
+        cl_top.addWidget(cl_clr)
+        cl_lay.addLayout(cl_top)
+
+        self._clip_ring_cb = QCheckBox("Record copied items (opt-in)")
+        self._clip_ring_cb.toggled.connect(self._on_toggle_clip_ring)
+        cl_lay.addWidget(self._clip_ring_cb)
+
+        self._clip_ring_box = QVBoxLayout()
+        self._clip_ring_box.setSpacing(3)
+        cl_lay.addLayout(self._clip_ring_box)
+        lay.addWidget(clip_card)
+
         mlbl = QLabel("LONG-TERM MEMORY")
         mlbl.setObjectName("sectionHeader")
         lay.addWidget(mlbl)
@@ -384,6 +499,7 @@ class WorkspaceDrawer(QWidget):
             self._file_status.setText("No file loaded. Drop a file anywhere or click Upload.")
             self._file_status.setStyleSheet(f"color:{PALETTE['text_dim']}; font-size:11px;")
 
+        self._refresh_clipboard_ring()
         self._clear_layout(self._mem_lay)
         mems = list_memories()
         if not mems:
@@ -414,6 +530,51 @@ class WorkspaceDrawer(QWidget):
             row.addWidget(del_b)
             self._mem_lay.insertWidget(self._mem_lay.count() - 1, card)
 
+    def _refresh_clipboard_ring(self) -> None:
+        from actions.clipboard_assistant import get_clipboard_history, is_history_enabled
+        from config import user_config
+        enabled = bool(user_config.get("general.clipboard_history_enabled", False)) or is_history_enabled()
+        self._clip_ring_cb.blockSignals(True)
+        self._clip_ring_cb.setChecked(enabled)
+        self._clip_ring_cb.blockSignals(False)
+
+        self._clear_box(self._clip_ring_box, keep_tail=0)
+
+        items = get_clipboard_history()[:4]
+        if not items:
+            lbl = QLabel("No items captured yet." if enabled else "Disabled — toggle above to save last 15 copies.")
+            lbl.setWordWrap(True)
+            lbl.setStyleSheet(f"color:{PALETTE['text_dim']}; font-size:10px;")
+            self._clip_ring_box.addWidget(lbl)
+            return
+
+        for idx, item in enumerate(items, 1):
+            b = QPushButton(f"{idx}. {item['preview'][:34]}")
+            b.setObjectName("clipItemBtn")
+            b.setFixedHeight(26)
+            b.setToolTip("Copy back to clipboard")
+            b.clicked.connect(lambda _, txt=item["text"]: self._copy_ring_item(txt))
+            self._clip_ring_box.addWidget(b)
+
+    def _on_toggle_clip_ring(self, checked: bool) -> None:
+        from actions.clipboard_assistant import set_history_enabled
+        from config import user_config
+        user_config.set_value("general.clipboard_history_enabled", bool(checked))
+        set_history_enabled(bool(checked))
+        self._refresh_clipboard_ring()
+
+    def _on_clear_clip_ring(self) -> None:
+        from actions.clipboard_assistant import clear_clipboard_history
+        clear_clipboard_history()
+        self._refresh_clipboard_ring()
+
+    def _copy_ring_item(self, txt: str) -> None:
+        try:
+            import pyperclip
+            pyperclip.copy(txt)
+        except Exception:
+            pass
+
     def _on_add_memory(self) -> None:
         text = self._mem_input.text().strip()
         if not text:
@@ -430,35 +591,134 @@ class WorkspaceDrawer(QWidget):
         forget_memory(category, key)
         self._refresh_memory()
 
-    # ── Tab 4: Macros ───────────────────────────────────────
+    # ── Tab 4: Profiles & Macros ────────────────────────────
     def _build_macros_tab(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
         lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(8)
 
-        lbl = QLabel("COMMAND ROUTINES")
+        lbl = QLabel("SMART PROFILES & ROUTINES")
         lbl.setObjectName("sectionHeader")
         lay.addWidget(lbl)
 
-        hint = QLabel("Say 'record morning routine', speak steps, then 'stop recording'.")
-        hint.setWordWrap(True)
-        hint.setStyleSheet(f"color:{PALETTE['text_dim']}; font-size:11px;")
-        lay.addWidget(hint)
+        # Inline Profile / Routine editor
+        ed = QFrame()
+        ed.setObjectName("drawerCard")
+        ed_lay = QVBoxLayout(ed)
+        ed_lay.setContentsMargins(8, 7, 8, 7)
+        ed_lay.setSpacing(5)
+        r1 = QHBoxLayout()
+        r1.setSpacing(5)
+        self._prof_name = QLineEdit()
+        self._prof_name.setPlaceholderText("Profile name (e.g. Work Mode)")
+        self._prof_after = QLineEdit()
+        self._prof_after.setPlaceholderText("After 09:00")
+        self._prof_after.setFixedWidth(96)
+        r1.addWidget(self._prof_name, 1)
+        r1.addWidget(self._prof_after)
+        ed_lay.addLayout(r1)
+
+        r2 = QHBoxLayout()
+        r2.setSpacing(5)
+        self._prof_steps = QLineEdit()
+        self._prof_steps.setPlaceholderText("Steps: mute spotify; focus vs code")
+        save_p = QPushButton("Save")
+        save_p.setObjectName("primaryBtn")
+        save_p.setFixedHeight(28)
+        save_p.clicked.connect(self._on_save_profile)
+        r2.addWidget(self._prof_steps, 1)
+        r2.addWidget(save_p)
+        ed_lay.addLayout(r2)
+        lay.addWidget(ed)
 
         self._macro_scroll, self._macro_lay = self._scroll_container()
         lay.addWidget(self._macro_scroll, 1)
         return w
 
+    def _on_save_profile(self) -> None:
+        from actions.macros import save_profile
+        name = self._prof_name.text().strip()
+        raw_steps = self._prof_steps.text().strip()
+        steps = [s.strip() for s in raw_steps.replace(";", "\n").splitlines() if s.strip()]
+        if not name or not steps:
+            return
+        after = self._prof_after.text().strip()
+        cond = {"after": after} if after else {}
+        save_profile(name, steps, condition=cond)
+        self._prof_name.clear()
+        self._prof_steps.clear()
+        self._prof_after.clear()
+        self._refresh_macros()
+
+    def _load_profile_into_editor(self, name: str, data: dict) -> None:
+        self._prof_name.setText(name.title())
+        self._prof_steps.setText("; ".join(data.get("steps") or []))
+        cond = data.get("condition") or {}
+        self._prof_after.setText(str(cond.get("after", "")))
+
     def _refresh_macros(self) -> None:
-        from actions.macros import list_macros, run_macro_by_name, delete_macro
+        from actions.macros import (
+            delete_macro,
+            delete_profile,
+            list_macros,
+            list_profiles,
+            run_macro_by_name,
+            run_profile_by_name,
+        )
         self._clear_layout(self._macro_lay)
+        profiles = list_profiles()
         macros = list_macros()
-        if not macros:
-            empty = QLabel("No saved routines yet.")
+
+        for name, pdata in profiles.items():
+            steps = pdata.get("steps") or []
+            cond = pdata.get("condition") or {}
+            card = QFrame()
+            card.setObjectName("drawerCard")
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(9, 8, 9, 8)
+            cl.setSpacing(4)
+            top = QHBoxLayout()
+            nm = QLabel(name.title())
+            nm.setStyleSheet(f"color:{PALETTE['text_primary']}; font-size:12px; font-weight:700;")
+            edit_b = QPushButton("Edit")
+            edit_b.setObjectName("compactSecondaryBtn")
+            edit_b.setFixedHeight(26)
+            edit_b.clicked.connect(lambda _, n=name, d=pdata: self._load_profile_into_editor(n, d))
+            run_b = QPushButton("Run")
+            run_b.setIcon(vector_icon("play", PALETTE["nova"], 12))
+            run_b.setObjectName("compactPrimaryBtn")
+            run_b.setFixedHeight(26)
+            run_b.clicked.connect(lambda _, n=name: run_profile_by_name(n, source="text"))
+            del_b = QPushButton()
+            del_b.setIcon(vector_icon("trash", PALETTE["text_dim"], 12))
+            del_b.setObjectName("iconButton")
+            del_b.setFixedSize(26, 26)
+            del_b.clicked.connect(lambda _, n=name: (delete_profile(n), self._refresh_macros()))
+            top.addWidget(nm, 1)
+            top.addWidget(edit_b)
+            top.addWidget(run_b)
+            top.addWidget(del_b)
+            cl.addLayout(top)
+
+            if cond:
+                c_parts = [f"{k}:{v}" for k, v in cond.items()]
+                c_lbl = QLabel("PROFILE · " + " ".join(c_parts))
+                c_lbl.setStyleSheet(f"color:{PALETTE['nova']}; font-size:9px; font-weight:700;")
+                cl.addWidget(c_lbl)
+
+            steps_lbl = QLabel("  ->  ".join(steps))
+            steps_lbl.setWordWrap(True)
+            steps_lbl.setStyleSheet(f"color:{PALETTE['text_muted']}; font-size:10px;")
+            cl.addWidget(steps_lbl)
+            self._macro_lay.insertWidget(self._macro_lay.count() - 1, card)
+
+        if not macros and not profiles:
+            empty = QLabel("No saved profiles or routines yet.")
             empty.setStyleSheet(f"color:{PALETTE['text_dim']}; font-size:11px; padding:6px;")
             self._macro_lay.insertWidget(0, empty)
             return
+
         for name, steps in macros.items():
             card = QFrame()
             card.setObjectName("drawerCard")
@@ -470,7 +730,7 @@ class WorkspaceDrawer(QWidget):
             nm.setStyleSheet(f"color:{PALETTE['text_primary']}; font-size:12px; font-weight:700;")
             run_b = QPushButton("Run")
             run_b.setIcon(vector_icon("play", PALETTE["nova"], 12))
-            run_b.setObjectName("primaryBtn")
+            run_b.setObjectName("compactPrimaryBtn")
             run_b.setFixedHeight(26)
             run_b.clicked.connect(lambda _, n=name: run_macro_by_name(n, source="text"))
             del_b = QPushButton()

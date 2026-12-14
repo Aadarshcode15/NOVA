@@ -55,8 +55,9 @@ DEFAULTS: dict[str, Any] = {
         "news":     False,
     },
     "general": {
-        "minimize_to_tray": True,
-        "city":             "",
+        "minimize_to_tray":          True,
+        "city":                      "",
+        "clipboard_history_enabled": False,
     },
 }
 
@@ -153,6 +154,7 @@ def apply_all() -> None:
     apply_language(cfg.get("voice", {}).get("language", "en"))
     apply_energy_threshold(cfg.get("voice", {}).get("energy_threshold", 600))
     apply_briefing_config(cfg)
+    apply_clipboard_history(bool(cfg.get("general", {}).get("clipboard_history_enabled", False)))
 
 
 def apply_engine(engine_str: str, manual: bool | None = None) -> None:
@@ -211,3 +213,12 @@ def apply_briefing_config(cfg: dict) -> None:
         "todo":     b.get("todo",     True),
         "news":     b.get("news",     False),
     })
+
+
+def apply_clipboard_history(enabled: bool) -> None:
+    """Enable or disable the opt-in 15-item clipboard history ring."""
+    try:
+        from actions.clipboard_assistant import set_history_enabled
+        set_history_enabled(bool(enabled))
+    except Exception:
+        pass

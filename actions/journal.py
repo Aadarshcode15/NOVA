@@ -41,6 +41,11 @@ def _write_entry(text: str, date: datetime | None = None) -> None:
         existing = f"# Journal — {d_str}\n\n"
     entry = f"**[{timestamp}]** {text.strip()}\n\n"
     path.write_text(existing + entry, encoding="utf-8")
+    try:
+        from core.file_index import index_file
+        index_file(path, kind="journal")
+    except Exception:
+        pass
 
 
 def add_entry_direct(text: str) -> None:
@@ -86,7 +91,8 @@ def _count_entries(date: datetime | None = None) -> int:
 TRIGGERS = (
     "voice note", "journal", "add a note", "add note",
     "record a note", "start a note", "new note",
-    "read my journal", "what did i note", "journal entry",
+    "read my journal", "what did i note", "what did i write",
+    "search my notes", "search my journal", "journal entry",
     "open journal", "today's notes", "yesterday's notes",
 )
 
@@ -113,6 +119,28 @@ def handle_journal(command: str) -> bool:
     c = command.lower().strip()
     if not any(t in c for t in TRIGGERS):
         return False
+
+    if any(k in c for k in ("what did i write about", "search my journal for", "search my notes for", "did i write about")):
+        topic = re.sub(
+            r"^(?:what did i write about|search my journal for|search my notes for|did i write about)\s*",
+            "",
+            c,
+        ).strip(" .?!")
+        if not topic:
+            speak("What topic should I look up in your notes?")
+            return True
+        from core.file_index import search_index
+        hits = search_index(topic, kind="journal", limit=5)
+        if not hits:
+            speak(f"I couldn't find anything about {topic} in your journal notes.")
+            return True
+        excerpts = "\n\n".join(f"[{Path(h['path']).stem}]: {h['snippet']}" for h in hits)
+        summary = raw_query(
+            f"Answer briefly in 2-3 spoken sentences what the user wrote about '{topic}' based on these journal excerpts:\n\n{excerpts}",
+            system="Summarize personal notes concisely for voice. No markdown.",
+        )
+        speak(summary or f"Found {len(hits)} journal notes mentioning {topic}: {hits[0]['snippet']}")
+        return True
 
     if any(t in c for t in _YESTERDAY_TRIGGERS):
         yesterday = datetime.now() - timedelta(days=1)

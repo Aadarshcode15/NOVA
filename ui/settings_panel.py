@@ -373,6 +373,10 @@ class SettingsPanel(QDialog):
             self._autostart_cb.setChecked(False)
         lay.addWidget(self._autostart_cb)
 
+        self._clip_hist_cb = QCheckBox("Record clipboard history ring (up to 15 copied items — opt-in)")
+        self._clip_hist_cb.setChecked(bool(self._cfg.get("general", {}).get("clipboard_history_enabled", False)))
+        lay.addWidget(self._clip_hist_cb)
+
         lay.addWidget(self._divider())
         lay.addWidget(self._section("SYSTEM INFO"))
         for label, value in [
@@ -457,8 +461,9 @@ class SettingsPanel(QDialog):
                 "news":     self._brief_news.isChecked(),
             },
             "general": {
-                "minimize_to_tray": self._minimize_tray.isChecked(),
-                "city":             self._city_input.text().strip(),
+                "minimize_to_tray":          self._minimize_tray.isChecked(),
+                "city":                      self._city_input.text().strip(),
+                "clipboard_history_enabled": self._clip_hist_cb.isChecked(),
             },
         }
 
@@ -472,6 +477,7 @@ class SettingsPanel(QDialog):
         uc.apply_energy_threshold(new_cfg["voice"]["energy_threshold"])
         uc.apply_briefing_time(time_str)
         uc.apply_briefing_config(new_cfg)
+        uc.apply_clipboard_history(new_cfg["general"]["clipboard_history_enabled"])
 
         if old_mic != new_mic:
             try:

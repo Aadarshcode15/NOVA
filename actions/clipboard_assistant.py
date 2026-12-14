@@ -1,17 +1,97 @@
 # actions/clipboard_assistant.py
 """
-Smart Clipboard Assistant — activates ONLY on explicit request.
-No background polling, no automatic triggers.
-
-Trigger: "see the clipboard" / "what did I copy" / "smart clipboard"
+Smart Clipboard Assistant + Opt-In 15-Item History Ring:
+  - Immediate clipboard inspection on "see the clipboard" / "what did I copy"
+  - Strict opt-in background history ring (up to 15 items) toggleable in Settings/UI or by voice
+  - Commands: "clipboard history", "paste item 2", "copy item 3", "clear clipboard history"
 """
+from collections import deque
+from datetime import datetime
 import re
+import threading
 import pyperclip
+from core.earcons import play_earcon
 from core.logger import log
-from core.voice  import speak
+from core.voice import _fire, speak
 from core.engine import raw_query
 
 import time as _time
+
+MAX_CLIPBOARD_HISTORY = 15
+_ring_lock = threading.RLock()
+_history_ring: deque[dict] = deque(maxlen=MAX_CLIPBOARD_HISTORY)
+_history_enabled: bool = False
+_watcher_started: bool = False
+
+
+def _record_to_ring(text: str) -> None:
+    clean = (text or "").strip()
+    if not clean or len(clean) > 12000:
+        return
+    with _ring_lock:
+        if _history_ring and _history_ring[0]["text"] == clean:
+            return
+        preview = clean[:90].replace("\n", " ").strip()
+        _history_ring.appendleft({
+            "text": clean,
+            "preview": preview,
+            "type": _detect_type(clean),
+            "time": datetime.now().strftime("%H:%M"),
+        })
+    _fire("clipboard_history", get_clipboard_history())
+
+
+def get_clipboard_history() -> list[dict]:
+    with _ring_lock:
+        return [dict(item) for item in _history_ring]
+
+
+def clear_clipboard_history() -> None:
+    with _ring_lock:
+        _history_ring.clear()
+    _fire("clipboard_history", [])
+
+
+def is_history_enabled() -> bool:
+    return _history_enabled
+
+
+def _ensure_watcher() -> None:
+    global _watcher_started
+    with _ring_lock:
+        if _watcher_started:
+            return
+        _watcher_started = True
+
+    def _watch():
+        last_seen = ""
+        while True:
+            _time.sleep(1.3)
+            if not _history_enabled:
+                continue
+            try:
+                cur = pyperclip.paste() or ""
+                if cur and cur.strip() and cur.strip() != last_seen:
+                    last_seen = cur.strip()
+                    _record_to_ring(last_seen)
+            except Exception:
+                pass
+
+    threading.Thread(target=_watch, daemon=True, name="Clipboard-Ring").start()
+
+
+def set_history_enabled(enabled: bool) -> None:
+    global _history_enabled
+    _history_enabled = bool(enabled)
+    if _history_enabled:
+        _ensure_watcher()
+        try:
+            cur = pyperclip.paste() or ""
+            if cur.strip():
+                _record_to_ring(cur.strip())
+        except Exception:
+            pass
+    log.info(f"[Clipboard] History ring -> {'ENABLED' if _history_enabled else 'DISABLED'}")
 
 # ── Session state ──────────────────────────────────────────────
 _clipboard_content:       str   = ""
@@ -175,7 +255,22 @@ TRIGGERS = (
     "what did i copy", "what's in my clipboard", "what is in my clipboard",
     "smart clipboard", "clipboard assistant", "analyze clipboard",
     "what have i copied", "clipboard", "show clipboard",
+    "clipboard history", "copied items", "recent copies",
+    "enable clipboard history", "disable clipboard history",
+    "clear clipboard history",
 )
+
+
+def _extract_item_index(c: str) -> int | None:
+    ord_map = {"first": 1, "1st": 1, "second": 2, "2nd": 2, "third": 3, "3rd": 3, "fourth": 4, "4th": 4, "fifth": 5, "5th": 5}
+    for k, v in ord_map.items():
+        if k in c:
+            return v
+    if "last" in c:
+        hist = get_clipboard_history()
+        return len(hist) if hist else None
+    m = re.search(r"\b(?:item|copy|number|#)?\s*(\d{1,2})\b", c)
+    return int(m.group(1)) if m else None
 
 
 # REPLACE:
@@ -183,6 +278,65 @@ def handle_clipboard(command: str) -> bool:
     global _clipboard_content, _clipboard_type, _clipboard_last_accessed
 
     c = command.lower().strip()
+
+    # ── Opt-in Clipboard History Ring controls ─────────────────
+    if "enable clipboard history" in c or "turn on clipboard history" in c:
+        from config import user_config
+        user_config.set_value("general.clipboard_history_enabled", True)
+        set_history_enabled(True)
+        speak("Clipboard history enabled. I will remember your last 15 copied items.")
+        return True
+
+    if "disable clipboard history" in c or "turn off clipboard history" in c:
+        from config import user_config
+        user_config.set_value("general.clipboard_history_enabled", False)
+        set_history_enabled(False)
+        speak("Clipboard history disabled.")
+        return True
+
+    if "clear clipboard history" in c:
+        clear_clipboard_history()
+        speak("Cleared clipboard history.")
+        return True
+
+    if any(k in c for k in ("clipboard history", "copied items", "recent copies", "what else did i copy")):
+        hist = get_clipboard_history()
+        if not hist:
+            hint = "" if is_history_enabled() else " Clipboard history is currently off; say 'enable clipboard history' to record automatically."
+            speak(f"No items in clipboard history yet.{hint}")
+            return True
+        summary_items = "; ".join(f"{i}. {item['preview'][:45]}" for i, item in enumerate(hist[:5], 1))
+        speak(f"You have {len(hist)} recent copied items. Top ones: {summary_items}.")
+        return True
+
+    m_hist_act = re.match(r"^(?:paste|copy|restore|use|summarize|summarise)\s+(?:clipboard\s+)?(?:item\s+|copy\s+|number\s+)?(?:first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th|last|\d{1,2})\b", c)
+    if m_hist_act:
+        idx = _extract_item_index(c)
+        hist = get_clipboard_history()
+        if not idx or not hist or idx < 1 or idx > len(hist):
+            speak(f"Clipboard history only has {len(hist)} item{'s' if len(hist) != 1 else ''}.")
+            return True
+        chosen = hist[idx - 1]["text"]
+        _clipboard_content = chosen
+        _clipboard_type = _detect_type(chosen)
+        _clipboard_last_accessed = _time.time()
+        if "summarize" in c or "summarise" in c:
+            summary = raw_query(
+                f"Summarize this text in 2 spoken sentences. No markdown:\n\n{chosen[:2500]}",
+                system="Summarize concisely for voice.",
+            )
+            speak(summary or chosen[:200])
+            return True
+        pyperclip.copy(chosen)
+        play_earcon("ok")
+        if c.startswith("paste"):
+            import pyautogui
+            _time.sleep(0.05)
+            pyautogui.hotkey("ctrl", "v")
+            speak(f"Pasted item {idx}.")
+        else:
+            speak(f"Copied item {idx} back to your clipboard.")
+        return True
 
     # ── Follow-up within active session window ──────────────────
     # Only handles follow-ups (read it / summarize it / open it etc.)
@@ -210,6 +364,7 @@ def handle_clipboard(command: str) -> bool:
         return True
 
     content = content.strip()
+    _record_to_ring(content)
     _clipboard_content       = content
     _clipboard_type          = _detect_type(content)
     _clipboard_last_accessed = _time.time()    # ← start session timer

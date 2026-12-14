@@ -60,9 +60,13 @@ def main() -> None:
         name="Brain-Builder",
     ).start()
 
-    # Start morning briefing scheduler
+    # Start morning briefing & meeting radar scheduler
     from memory.proactive import start_briefing_scheduler
     start_briefing_scheduler()
+
+    # Start background SQLite FTS5 local file/journal indexer
+    from core.file_index import start_background_indexer
+    start_background_indexer()
 
     # Register voice command callback and start persistent audio loop
     set_command_callback(on_command)

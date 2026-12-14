@@ -21,7 +21,7 @@ _last_category = "general"
 
 VALID_CATEGORIES = frozenset({
     "spotify", "weather", "news", "reminder", "todo", "whatsapp",
-    "system", "window", "dictation", "youtube", "files", "code", "search",
+    "system", "window", "focus", "dictation", "youtube", "files", "code", "search",
     "memory", "vision", "desktop", "browser", "calendar", "email",
     "clipboard", "macro", "journal", "general",
 })
@@ -39,24 +39,29 @@ _RAW_FAST_INTENTS: list[tuple] = [
     (r"^voice note[,:]? ?(.*)$",                                                  "journal", "add", {}),
     (r"^add (a )?note[,:]? ?(.*)$",                                               "journal", "add", {}),
     (r"^(read |open |show )?(my )?(journal|voice notes?|today'?s? notes?|yesterday'?s? (notes?|journal))$", "journal", "read", {}),
-    (r"^what did i note\b",                                                       "journal", "read", {}),
+    (r"^(what did i note|what did i write about|search my (?:journal|notes) for|did i write about)\b", "journal", "read", {}),
 
-    # Macros — strict suffixes so "play music on spotify" isn't hijacked
+    # Macros & Smart Desktop Profiles
     (r"^record\s+.+",                                                             "macro", "record", {}),
     (r"^(stop|done|finish) recording$",                                           "macro", "stop",   {}),
-    (r"^(list|show) (my )?(routines?|macros?)$",                                  "macro", "list",   {}),
+    (r"^(list|show) (my )?(routines?|macros?|profiles?|desktop profiles?)$",      "macro", "list",   {}),
     (r"^(delete|remove) (the )?(routine|macro)\b",                                "macro", "delete", {}),
     (r"^(run|execute) .+ (routine|macro)$",                                       "macro", "run",    {}),
+    (r"^(?:(?:activate|enable|switch to|enter|start|turn on|run)\s+)?(work mode|study mode|night wind-?down)$", "macro", "profile", {}),
+    (r"^(conditional routines|run active profiles|auto routines)$",               "macro", "profile", {}),
 
-    # Clipboard
+    # Clipboard & Opt-in History Ring
     (r"^(see|check|read|show|analyze|analyse|what'?s? in|what is in) (my |the )?clipboard$", "clipboard", "check", {}),
-    (r"^(what did i copy|what have i copied|smart clipboard)$",                     "clipboard", "check", {}),
+    (r"^(what did i copy|what have i copied|what else did i copy|smart clipboard|clipboard history|recent copies|show copied items)$", "clipboard", "check", {}),
+    (r"^(enable|disable|turn on|turn off|clear) clipboard history$",              "clipboard", "history", {}),
+    (r"^(paste|copy|restore|use|summarize|summarise)\s+(clipboard\s+)?(item\s+|copy\s+|number\s+)?(first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th|last|\d{1,2})\b", "clipboard", "history", {}),
 
     # Calendar & Email — before generic "open" or "check"
     (r"^(what'?s?|what is|do i have|check) (on )?(my )?(calendar|schedule)\b",    "calendar", "read",   {}),
     (r"^(my|today'?s?|tomorrow'?s?) (schedule|calendar)\??$",                     "calendar", "read",   {}),
     (r"^(what do i have|do i have anything) (today|tomorrow|this week)",          "calendar", "read",   {}),
     (r"^(any|my|upcoming) (meetings?|events?|appointments?)",                     "calendar", "read",   {}),
+    (r"^(join|open) (my |the |next )?meeting( link)?$",                           "calendar", "join",   {}),
     (r"^(add|create|schedule|book) (a |an )?(meeting|event|appointment)",         "calendar", "create", {}),
     (r"^(what'?s? my next|next) (meeting|event)$",                                "calendar", "read",   {}),
 
@@ -110,6 +115,12 @@ _RAW_FAST_INTENTS: list[tuple] = [
     (r"^(clear|wipe|erase|forget) (my )?memory$",                                 "memory",  "clear",    {}),
     (r"^(what'?s?|what is) on (my )?screen|look at my screen",                    "vision",  "describe", {}),
     (r"^(describe|analyse|analyze|read) (my )?screen$",                           "vision",  "describe", {}),
+    (r"^(describe this window|explain (this|the) error|what'?s? wrong here|fix (this|the) error|summarize what i'?m reading|summarise what i'?m reading|summarize this window|copy text from (my )?screen|grab text from screen|ocr screen|extract text from screen)\b", "vision", "analyze", {}),
+
+    # Focus / Pomodoro timer — before window so "focus session" never clashes with window focus
+    (r".*\b(focus session|focus timer|pomodoro|deep work|break timer|focus time left|focus status)\b", "focus", "manage", {}),
+    (r"^(pause|resume|stop|end|cancel) focus$",                                   "focus",  "manage", {}),
+    (r"^(take|start|begin) (a )?(\d+[-\s]*(?:min|mins|minute|minutes|m)\s+)?break$", "focus", "break", {}),
 
     # Code generation — before system so "build calculator in python" never opens calc.exe
     (r"^(write|create|build|make|generate|develop)\s+.*\b(in python|python|html|css|js|javascript|typescript|java|sql|code|script|program|website|webpage|calculator|form|game|api|bot)\b", "code", "write", {}),
@@ -130,6 +141,9 @@ _RAW_FAST_INTENTS: list[tuple] = [
     (r"^(lock my pc|lock pc|lock screen|lock computer|sleep my pc|sleep pc|put pc to sleep|shut down my pc|shutdown my pc|shutdown pc|shut down pc|restart my pc|restart pc|reboot pc|cancel shutdown|empty recycle bin)$", "window", "power", {}),
     (r"^(kill|terminate|end task|force close)\s+.+",                               "window", "kill",   {}),
     (r"^(delete|remove)\s+(?:the\s+)?file\b",                                      "files",  "delete", {}),
+    (r"^(?:find|search|locate)\s+(?:the\s+|a\s+)?(?:file|folder|document)s?\b",    "files",  "find",   {}),
+    (r"^(?:find|where\s+is)\s+my\s+(?!.*\b(?:phone|location|ip|meeting|schedule|calendar|email|flight|package|order)\b).+", "files", "find", {}),
+    (r"^(?:find|where\s+is|open)\s+.*\.(?:pdf|docx?|xlsx?|pptx?|txt|csv|md|py|zip)\b", "files", "find", {}),
     (r"^(mute|unmute)\s+(?!mic|microphone|system\b).+",                            "window", "audio",  {}),
     (r"^set\s+(?!the\s+|system\s+|my\s+).+?\s+volume\s+to\s+\d+\s*(?:%|percent)?$", "window", "audio",  {}),
 

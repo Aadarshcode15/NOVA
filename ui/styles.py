@@ -396,6 +396,49 @@ QPushButton#dangerBtn {{
 QPushButton#dangerBtn:hover {{
     background-color: {rgba(p['danger'], 0.22)};
 }}
+QPushButton#compactPrimaryBtn {{
+    background-color: {rgba(accent, 0.16)};
+    border: 1px solid {rgba(accent, 0.55)};
+    color: {accent};
+    border-radius: 6px;
+    padding: 2px 10px;
+    font-size: 11px;
+    font-weight: 600;
+}}
+QPushButton#compactPrimaryBtn:hover {{
+    background-color: {rgba(accent, 0.28)};
+    border: 1px solid {accent};
+}}
+QPushButton#compactSecondaryBtn, QPushButton#clipItemBtn {{
+    background-color: {p['bg_surface']};
+    border: 1px solid {p['border']};
+    color: {p['text_primary']};
+    border-radius: 6px;
+    padding: 2px 10px;
+    font-size: 11px;
+    font-weight: 600;
+}}
+QPushButton#clipItemBtn {{
+    text-align: left;
+    font-weight: 500;
+}}
+QPushButton#compactSecondaryBtn:hover, QPushButton#clipItemBtn:hover {{
+    background-color: {p['bg_hover']};
+    border: 1px solid {rgba(accent, 0.55)};
+    color: {accent};
+}}
+QPushButton#compactDangerBtn {{
+    background-color: {rgba(p['danger'], 0.12)};
+    border: 1px solid {rgba(p['danger'], 0.38)};
+    color: #fb7185;
+    border-radius: 6px;
+    padding: 2px 10px;
+    font-size: 11px;
+    font-weight: 600;
+}}
+QPushButton#compactDangerBtn:hover {{
+    background-color: {rgba(p['danger'], 0.22)};
+}}
 QFrame#fileChip {{
     background-color: {rgba(accent, 0.12)};
     border: 1px solid {rgba(accent, 0.45)};
