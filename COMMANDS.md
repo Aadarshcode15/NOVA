@@ -16,10 +16,12 @@ Complete reference of voice & text commands, hands-free controls, and examples.
 - [Music (Spotify) & Media Keys](#music-spotify--media-keys)
 - [Communication](#communication)
 - [Calendar & Pre-Meeting Join](#calendar--pre-meeting-join)
+- [Web Search & Live Scores](#web-search--live-scores)
 - [Browser Navigation & Automation](#browser-navigation--automation)
 - [YouTube](#youtube)
 - [Code Helper](#code-helper)
 - [Files, Instant FTS5 Search & Safe Delete](#files-instant-fts5-search--safe-delete)
+- [Desktop Organizer & Wallpaper](#desktop-organizer--wallpaper)
 - [File Upload & Analysis](#file-upload--analysis)
 - [Smart Clipboard & Clipboard History Ring](#smart-clipboard--clipboard-history-ring)
 - [Memory](#memory)
@@ -123,7 +125,7 @@ Tracked live in the **Floating Mini HUD** pill (`FOC MM:SS` / `BRK MM:SS`) and t
 
 | Command | Example | Action |
 |---|---|---|
-| `Open [app name]` | `Open Chrome` / `Open VS Code` | Opens configured or Windows-searched apps |
+| `Open [app / site name]` | `Open Chrome` / `Open VS Code` / `Open YouTube` | Opens configured apps, Windows-searched apps, or common sites |
 | `Volume up` / `Volume down` | `Volume up` | Adjusts master system volume |
 | `Set volume to [0–100]` | `Set volume to 50` | Sets exact master volume level |
 | `Mute` / `Unmute` | `Mute` | Toggles system audio mute |
@@ -132,7 +134,6 @@ Tracked live in the **Floating Mini HUD** pill (`FOC MM:SS` / `BRK MM:SS`) and t
 | `Take a screenshot` | `Take a screenshot` | Captures and saves a desktop screenshot |
 | `Check battery` | `Check battery` | Reports battery percentage and charging state |
 | `What time is it` / `What's the date` | `What time is it` | Reports current time or date |
-| `System alerts` / `Alert status` | `Check alerts` | Reports any active hardware/resource alert states |
 
 ---
 
@@ -157,7 +158,7 @@ Tracked live in the **Floating Mini HUD** pill (`FOC MM:SS` / `BRK MM:SS`) and t
 | `Message [contact] saying [text]` | `Message Alex saying I am on my way` | Sends a WhatsApp message |
 | `Check my emails` / `Any new emails` | `Check my emails` | Lists unread Gmail messages |
 | `Summarize that email` | `Summarize that email` | Summarizes the recent or specified email |
-| `Find emails from [name]` | `Find emails from Rohan` | Searches inbox by sender |
+| `Emails from [name]` / `Search emails [query]` | `Emails from Rohan` | Searches inbox by sender or topic |
 | `Send an email to [contact] saying [msg]` | `Send email to bob@example.com saying Hi` | Shows draft confirmation (`yes`/`cancel`) before sending |
 
 ---
@@ -171,6 +172,16 @@ Tracked live in the **Floating Mini HUD** pill (`FOC MM:SS` / `BRK MM:SS`) and t
 | `Schedule a meeting with [name] tomorrow at [time]` | `Schedule a meeting with Sam tomorrow at 3 PM` | Creates a calendar event |
 | `What's my next meeting` | `What's my next meeting` | Reports the next upcoming event |
 | `Join meeting` / `Open meeting link` | `Join meeting` | Opens the active/upcoming Meet, Zoom, or Teams link in your browser |
+
+---
+
+## Web Search & Live Scores
+
+| Command | Example | Action |
+|---|---|---|
+| `Search for [topic]` / `Google [topic]` | `Search for FastAPI tutorials` | Opens Google Search results in your default browser |
+| `What is` / `Who is` / `How to` / `Look up [topic]` | `Look up quantum computing` | Searches DuckDuckGo and reads a concise spoken summary |
+| `Live score` / `Cricket score` / `[A] vs [B]` | `Cricket score` | Fetches live match score and reads an update |
 
 ---
 
@@ -191,8 +202,8 @@ Tracked live in the **Floating Mini HUD** pill (`FOC MM:SS` / `BRK MM:SS`) and t
 
 | Command | Example | Action |
 |---|---|---|
-| `Search Amazon for [product]` | `Search Amazon for mechanical keyboard` | Opens Amazon and searches |
-| `Search LinkedIn for [job title]` | `Search LinkedIn for Python developer` | Opens LinkedIn and searches |
+| `Search on Amazon for [product]` | `Search on Amazon for mechanical keyboard` | Opens Amazon and searches |
+| `Search on LinkedIn for [job title]` | `Search on LinkedIn for Python developer` | Opens LinkedIn and searches |
 | `Browse to [website]` / `Open [site].com` | `Browse to github.com` | Navigates to a URL |
 | `What's on this page` / `Summarize this page` | `Summarize this page` | Summarizes the automated browser page |
 | `Click on [text]` | `Click on Sign In` | Clicks the matching page element |
@@ -235,6 +246,16 @@ Powered by a background SQLite FTS5 index over **Desktop**, **Documents**, **Nov
 | `Create file [name]` / `Create folder [name]` | `Create file notes.txt` | Creates a file or folder on Desktop |
 | `Read file [name]` | `Read file budget.txt` | Reads text from Desktop or Documents |
 | `Delete file [name]` / `Remove file [name]` | `Delete file draft.txt` *(dual-confirmed)* | Moves file to the **Windows Recycle Bin** after confirmation |
+
+---
+
+## Desktop Organizer & Wallpaper
+
+| Command | Example | Action |
+|---|---|---|
+| `Organize desktop` / `Clean desktop` | `Organize desktop` | Sorts desktop files into Images, Videos, Audio, Documents, Code, Archives, and Others folders |
+| `List desktop` / `What's on my desktop` | `What's on my desktop` | Counts and lists desktop files and folders |
+| `Set wallpaper to [name]` / `Change wallpaper to [name]` | `Set wallpaper to sunset` | Sets desktop wallpaper from Desktop or Pictures |
 
 ---
 
@@ -359,7 +380,7 @@ Compound requests with conditionals or multiple tools automatically run through 
 |---|---|
 | `Check my calendar tomorrow, and if I'm free at 4 PM, add gym` | Checks tomorrow's schedule, verifies availability, then creates the event |
 | `Mute Spotify and kill Notepad` | Mutes Spotify via Windows Mixer, then prompts dual confirmation before closing Notepad |
-| `Add buy milk to my to-do list and tell me what's left` | Calls task tools in sequence and replies once all steps finish |
+| `Set volume to 40 and start a 25-minute focus session` | Sets system volume, then starts a Pomodoro focus countdown |
 
 ---
 

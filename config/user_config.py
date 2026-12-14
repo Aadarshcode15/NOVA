@@ -35,6 +35,11 @@ DEFAULTS: dict[str, Any] = {
     },
     "voice": {
         "language":              "en",
+        "stt_mode":              "smart",   # "smart" | "local_first" | "offline"
+        "groq_stt_model":        "whisper-large-v3",
+        "gemini_stt_model":      "gemini-3-flash-preview",
+        "moonshine_arch":        "medium-streaming",
+        "vad_enabled":           True,
         "whisper_model":         "small.en",
         "energy_threshold":      600,
         "mic_device_index":      MIC_DEVICE_INDEX,

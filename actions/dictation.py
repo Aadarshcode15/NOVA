@@ -45,6 +45,7 @@ _START_TRIGGERS = (
     "dictation mode", "dictate mode", "start dictation", "start dictating",
     "begin dictation", "begin dictating", "start typing",
     "voice typing", "type mode", "enable dictation",
+    "dictation mode on", "dictation on", "turn on dictation", "turn on dictation mode",
 )
 
 
@@ -192,7 +193,9 @@ def handle_dictation_command(command: str) -> bool:
         start_dictation(m_start_in.group(1).strip())
         return True
 
-    if c in _START_TRIGGERS or c == "dictate":
+    if c in _START_TRIGGERS or c == "dictate" or re.match(
+        r"^(?:dictat(?:ion|e) mode(?:\s+(?:on|now|all))?|turn on dictat(?:ion|ing)(?:\s+mode)?)$", c
+    ):
         start_dictation()
         return True
 

@@ -31,6 +31,8 @@ _APP_ALIASES = {
     "terminal": "windowsterminal",
     "cmd": "cmd",
     "powershell": "powershell",
+    "chat gpt": "chatgpt",
+    "chatgpt": "chatgpt",
 }
 
 _EXCLUDED_SWITCH = ("nova", "sora", "gemini", "groq", "ollama", "hindi", "marathi", "english")
@@ -96,6 +98,8 @@ def find_window(query: str) -> dict | None:
     if not q:
         return None
     alias = _APP_ALIASES.get(q, q)
+    q_compact = re.sub(r"[\s.\-_]+", "", q)
+    alias_compact = re.sub(r"[\s.\-_]+", "", alias)
     windows = list_windows()
     # Exact / prefix process name match first
     for w in windows:
@@ -106,7 +110,15 @@ def find_window(query: str) -> dict | None:
         if alias in w["proc"] or q in w["proc"]:
             return w
     for w in windows:
-        if q in w["title"].lower() or alias in w["title"].lower():
+        title_low = w["title"].lower()
+        if q in title_low or alias in title_low:
+            return w
+    for w in windows:
+        proc_compact = re.sub(r"[\s.\-_]+", "", w["proc"].removesuffix(".exe"))
+        title_compact = re.sub(r"[\s.\-_]+", "", w["title"].lower())
+        if (q_compact and (q_compact in proc_compact or q_compact in title_compact)) or (
+            alias_compact and (alias_compact in proc_compact or alias_compact in title_compact)
+        ):
             return w
     return None
 

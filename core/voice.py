@@ -768,6 +768,12 @@ def _log_microphone_info(selected_idx: int | None) -> None:
 SORA_MISHEARS = ("chhora", "chora", "tora", "tura", "shora", "zora", "hora", "sara", "sarah")
 NOVA_MISHEARS = ("innova", "inova", "naova", "nava", "noa")
 _KNOWN_ARTIFACTS = frozenset({"trial", "trials"})
+_BRAND_FIXES: tuple[tuple[re.Pattern, str], ...] = (
+    (re.compile(r"\bchat\s+g\.?\s*p\.?\s*t\.?\b", re.IGNORECASE), "ChatGPT"),
+    (re.compile(r"\byou\s+tube\b", re.IGNORECASE), "YouTube"),
+    (re.compile(r"\bwhats\s+app\b", re.IGNORECASE), "WhatsApp"),
+    (re.compile(r"\bv\s*\.?\s*s\s*\.?\s*code\b", re.IGNORECASE), "VS Code"),
+)
 
 
 def _correct_mishears(text: str) -> str:
@@ -778,7 +784,10 @@ def _correct_mishears(text: str) -> str:
             words[i] = "sora"
         elif w in NOVA_MISHEARS:
             words[i] = "nova"
-    return " ".join(words)
+    out = " ".join(words)
+    for pat, repl in _BRAND_FIXES:
+        out = pat.sub(repl, out)
+    return out
 
 
 # ── Persistent Audio Loop (sounddevice ring buffer) ────────
@@ -787,14 +796,31 @@ def _open_input_stream(device_idx: int | None, block_q: _queue.Queue):
     import sounddevice as sd
 
     def _make_callback(native_sr: int):
+        import math
+        try:
+            from scipy.signal import resample_poly as _resample_poly
+        except Exception:
+            _resample_poly = None
+        gcd = math.gcd(SAMPLE_RATE, native_sr) if native_sr != SAMPLE_RATE else 1
+        up = SAMPLE_RATE // gcd
+        down = native_sr // gcd
+
         def _callback(indata, frames, time_info, status):
             raw_bytes = bytes(indata)
             if native_sr != SAMPLE_RATE and len(raw_bytes) >= 2:
                 arr = np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32)
                 target_len = max(1, int(round(len(arr) * (SAMPLE_RATE / native_sr))))
-                xp = np.linspace(0.0, 1.0, len(arr), endpoint=False)
-                x_new = np.linspace(0.0, 1.0, target_len, endpoint=False)
-                raw_bytes = np.interp(x_new, xp, arr).astype(np.int16).tobytes()
+                if _resample_poly is not None and len(arr) >= 16:
+                    res = _resample_poly(arr, up, down)
+                    if len(res) > target_len:
+                        res = res[:target_len]
+                    elif len(res) < target_len:
+                        res = np.pad(res, (0, target_len - len(res)), mode="edge")
+                else:
+                    xp = np.linspace(0.0, 1.0, len(arr), endpoint=False)
+                    x_new = np.linspace(0.0, 1.0, target_len, endpoint=False)
+                    res = np.interp(x_new, xp, arr)
+                raw_bytes = np.clip(res, -32768.0, 32767.0).astype(np.int16).tobytes()
             try:
                 block_q.put_nowait(raw_bytes)
             except _queue.Full:
@@ -962,14 +988,15 @@ def audio_loop() -> None:
     speak("Neural Operative Voice Assistant online. I am ready for your command.", get_assistant())
     log.info(f"[Voice] NOVA active on startup — {_active_window_secs() // 60}m window")
 
-    # Ring buffer retains ~380ms pre-speech so wake words / first syllables aren't clipped
-    pre_roll: deque[np.ndarray] = deque(maxlen=12)
+    # Ring buffer retains ~480ms pre-speech so initial consonants / wake words aren't clipped
+    pre_roll: deque[np.ndarray] = deque(maxlen=15)
     barge_frames: deque[np.ndarray] = deque(maxlen=28)
     barge_hits: deque[int] = deque(maxlen=6)
     recording = False
     recorded_frames: list[np.ndarray] = []
     rec_start_t = 0.0
     last_voice_t = 0.0
+    vad_hits = 0
 
     _was_speaking = False
     _last_routed_text = ""
@@ -1009,12 +1036,14 @@ def audio_loop() -> None:
                 barge_frames.clear()
                 barge_hits.clear()
                 recording = False
+                vad_hits = 0
                 recorded_frames.clear()
                 pre_roll.clear()
+                stt_engine.reset_vad()
                 time.sleep(0.08)
                 continue
 
-            # Echo guard with acoustic voice barge-in detection during TTS playback
+            # Echo guard with acoustic + Silero VAD barge-in detection during TTS playback
             # Never hijack an active recording already started by barge-in or PTT
             now = time.time()
             tts_active = (
@@ -1033,8 +1062,12 @@ def audio_loop() -> None:
                     pcm_b = np.frombuffer(raw_b, dtype=np.int16)
                     f32_b = pcm_b.astype(np.float32) / 32768.0
                     mic_b = float(np.sqrt(np.mean(np.square(f32_b)))) if len(f32_b) else 0.0
+                    vad_b = stt_engine.vad_prob(f32_b)
+                    barge_ok = should_barge_in(mic_b, _tts_output_rms, active_thresh) and (
+                        vad_b is None or vad_b >= 0.42
+                    )
                     barge_frames.append(pcm_b)
-                    barge_hits.append(1 if should_barge_in(mic_b, _tts_output_rms, active_thresh) else 0)
+                    barge_hits.append(1 if barge_ok else 0)
                     if sum(barge_hits) >= 3:
                         log.info(
                             f"[Voice] Barge-in detected (mic_rms={mic_b:.3f}, "
@@ -1063,11 +1096,13 @@ def audio_loop() -> None:
             if _was_speaking and not recording:
                 if sum(barge_hits) >= 1 and barge_frames:
                     # Preserve onset of speech started at the end of TTS playback
-                    pre_roll.extend(list(barge_frames)[-12:])
+                    pre_roll.extend(list(barge_frames)[-15:])
                 else:
                     _drain_queue(block_q)
+                    stt_engine.reset_vad()
                 barge_frames.clear()
                 barge_hits.clear()
+                vad_hits = 0
                 _was_speaking = False
                 if _nova_state == NovaState.ACTIVE and _state != VoiceState.LISTENING:
                     set_state(VoiceState.LISTENING)
@@ -1118,6 +1153,7 @@ def audio_loop() -> None:
 
             samples_f32 = pcm_i16.astype(np.float32) / 32768.0
             rms = float(np.sqrt(np.mean(np.square(samples_f32)))) if len(samples_f32) else 0.0
+            vad_p = stt_engine.vad_prob(samples_f32) if max_abs > 0 else 0.0
 
             # Stream live microphone meter to UI when not speaking
             _fire("audio_level", min(1.0, rms * 8.0))
@@ -1125,6 +1161,7 @@ def audio_loop() -> None:
             followup_now = is_followup_active()
             is_active = (_nova_state == NovaState.ACTIVE)
             listen_active = is_active or followup_now
+            noise_floor = max(0.0042, ambient_rms * 1.4)
             sleep_thresh = max(0.011, min(ambient_rms * 2.2, 0.025))
             thresh = active_thresh if listen_active else sleep_thresh
 
@@ -1132,6 +1169,7 @@ def audio_loop() -> None:
             if ptt_forced and not recording:
                 _ptt_event.clear()
                 recording = True
+                vad_hits = 0
                 recorded_frames = list(pre_roll) + [pcm_i16]
                 rec_start_t = now
                 last_voice_t = now
@@ -1140,14 +1178,32 @@ def audio_loop() -> None:
 
             if not recording:
                 pre_roll.append(pcm_i16)
-                if rms >= thresh:
+                if vad_p is not None:
+                    vad_start = 0.42 if listen_active else 0.55
+                    if vad_p >= vad_start and rms >= noise_floor:
+                        vad_hits += 1
+                    else:
+                        vad_hits = 0
+                    speech_started = (
+                        (vad_hits >= 2)
+                        or (vad_p >= 0.72 and rms >= noise_floor)
+                        or (rms >= max(thresh * 1.7, 0.042))
+                    )
+                else:
+                    speech_started = rms >= thresh
+                if speech_started:
                     recording = True
+                    vad_hits = 0
                     recorded_frames = list(pre_roll) + [pcm_i16]
                     rec_start_t = now
                     last_voice_t = now
             else:
                 recorded_frames.append(pcm_i16)
-                if rms >= thresh * 0.78:
+                still_speaking = (
+                    (vad_p is not None and vad_p >= 0.28 and rms >= noise_floor * 0.65)
+                    or (rms >= thresh * 0.78)
+                )
+                if still_speaking:
                     last_voice_t = now
 
                 try:
@@ -1171,6 +1227,8 @@ def audio_loop() -> None:
 
                 if (silence >= pause_limit and elapsed >= 0.45) or elapsed >= max_len:
                     recording = False
+                    vad_hits = 0
+                    stt_engine.reset_vad()
                     utterance = np.concatenate(recorded_frames)
                     recorded_frames.clear()
                     pre_roll.clear()
@@ -1218,7 +1276,19 @@ def _process_sleep_utterance(utterance: np.ndarray) -> None:
     log.info(f"[Sleep] Heard: '{text}'")
     if _is_wake_word(text):
         log.info("[Wake] Wake word detected!")
-        _wake_up(silent=False)
+        tail = re.sub(
+            r"^(?:hey\s+)?(?:nova|noba|nava|novo|nora|noah|no va|n o v a)\b[\s,]*",
+            "",
+            _correct_mishears(text).strip(),
+            flags=re.IGNORECASE,
+        ).strip(" .,!?")
+        if _command_callback and tail and (len(tail.split()) >= 2 or tail.lower() in {"time", "date", "weather", "news", "battery", "briefing"}):
+            _wake_up(silent=True)
+            turn_id = perf.start_turn(source="voice")
+            _fire("transcript", {"who": "user", "text": tail, "source": "voice"})
+            _command_callback(get_assistant(), tail, "voice", turn_id)
+        else:
+            _wake_up(silent=False)
 
 
 def _process_active_utterance(

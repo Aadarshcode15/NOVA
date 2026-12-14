@@ -193,10 +193,25 @@ class SettingsPanel(QDialog):
         lay.addWidget(self._divider())
         lay.addWidget(self._section("SPEECH RECOGNITION & TTS"))
 
+        self._stt_mode_combo = QComboBox()
+        for val, label in [
+            ("smart", "Cloud Smart (Groq large-v3 -> Gemini 3 Flash -> Moonshine)"),
+            ("local_first", "Local Fast First (Moonshine -> Groq -> Gemini)"),
+            ("offline", "Offline Only (Moonshine / Whisper)"),
+        ]:
+            self._stt_mode_combo.addItem(label, val)
+        stt_idx = max(0, self._stt_mode_combo.findData(str(v.get("stt_mode", "smart"))))
+        self._stt_mode_combo.setCurrentIndex(stt_idx)
+        lay.addWidget(self._row("STT pipeline", self._stt_mode_combo))
+
+        self._vad_cb = QCheckBox("Use neural Silero VAD speech gate (blocks noise and clipping)")
+        self._vad_cb.setChecked(bool(v.get("vad_enabled", True)))
+        lay.addWidget(self._row("Neural Silero VAD", self._vad_cb))
+
         self._whisper_combo = QComboBox()
         self._whisper_combo.addItems(["tiny.en", "base.en", "small.en", "medium.en"])
         self._whisper_combo.setCurrentText(v.get("whisper_model", "small.en"))
-        lay.addWidget(self._row("Local Whisper model", self._whisper_combo))
+        lay.addWidget(self._row("Local Whisper backup", self._whisper_combo))
 
         # Sensitivity slider
         sens_row = QHBoxLayout()
@@ -441,6 +456,11 @@ class SettingsPanel(QDialog):
             },
             "voice": {
                 "language":              self._lang_combo.currentData(),
+                "stt_mode":              self._stt_mode_combo.currentData(),
+                "groq_stt_model":        self._cfg.get("voice", {}).get("groq_stt_model", "whisper-large-v3"),
+                "gemini_stt_model":      self._cfg.get("voice", {}).get("gemini_stt_model", "gemini-3-flash-preview"),
+                "moonshine_arch":        self._cfg.get("voice", {}).get("moonshine_arch", "medium-streaming"),
+                "vad_enabled":           self._vad_cb.isChecked(),
                 "whisper_model":         self._whisper_combo.currentText(),
                 "energy_threshold":      self._threshold_slider.value(),
                 "mic_device_index":      new_mic,

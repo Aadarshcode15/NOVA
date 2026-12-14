@@ -99,7 +99,8 @@ APPS = {
     "microsoft teams":     "search",
     "slack":               "search",
     "vlc":                 "search",
-    "chat gpt":             "search",
+    "chatgpt":             "search",
+    "chat gpt":            "search",
 
 }
 

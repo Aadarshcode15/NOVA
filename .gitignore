@@ -26,6 +26,7 @@ Thumbs.db
 # Models / large binaries
 kokoro-v1.0.onnx
 voices-v1.0.bin
+data/models/
 .cache
 
 # ── Google OAuth — NEVER COMMIT ──────────────────────────
