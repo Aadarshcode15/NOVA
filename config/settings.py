@@ -55,15 +55,18 @@ class Engine:
     GROQ   = "groq"
     OLLAMA = "ollama"
 
-# REPLACE:
-GEMINI_MODEL  = "gemini-2.5-flash"      # AI reasoning only — TTS removed
-GROQ_MODEL    = "openai/gpt-oss-20b"
-GROQ_VISION_MODEL  = "qwen/qwen3.6-27b"  # free, fast vision
-OLLAMA_MODEL  = "gemma4:e4b"
-OLLAMA_HOST   = "http://localhost:11434"
-VISION_MODEL  = "gemini-2.5-flash"   # fallback for vision tasks if GROQ model fails
+APP_VERSION       = "3.0.0"
+GEMINI_MODEL      = "gemini-2.5-flash"
+GROQ_MODEL        = "openai/gpt-oss-20b"
+GROQ_INTENT_MODEL = "qwen/qwen3.8-27b"
+GROQ_VISION_MODEL = "qwen/qwen3.8-27b"
+OLLAMA_MODEL      = "gemma4:e4b"
+OLLAMA_HOST       = "http://localhost:11434"
+VISION_MODEL      = "gemini-2.5-flash"
 
-DEFAULT_ENGINE = Engine.GROQ
+DEFAULT_ENGINE    = Engine.GROQ
+DEFAULT_PTT_HOTKEY = "Ctrl+Space"
+TTS_SPEED          = 1.15
 
 # ── Voice / Audio ──────────────────────────────────────────
 SAMPLE_RATE       = 16000

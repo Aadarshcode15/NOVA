@@ -1,36 +1,78 @@
 # core/engine.py
+"""
+Multi-engine AI backend (Groq, Gemini, Ollama) with:
+- Thread-safe pooled HTTP clients for low latency
+- Smart routing vs manual pinning
+- Streaming LLM-to-TTS sentence chunking
+- Automatic image compression for Vision APIs
+"""
+import base64
+import io
+import re
 import threading
 from collections import deque
+from typing import Callable
+
 from config.settings import (
     Engine, DEFAULT_ENGINE,
     GEMINI_API_KEY, GEMINI_MODEL,
-    GROQ_API_KEY, GROQ_MODEL,
-    OLLAMA_HOST, OLLAMA_MODEL,
+    GROQ_API_KEY, GROQ_MODEL, GROQ_VISION_MODEL,
+    OLLAMA_HOST, OLLAMA_MODEL, VISION_MODEL,
 )
+from config import user_config
 from core.prompt import build_prompt
 from core.logger import log
+from core import perf
 
 
 # ── Active State ───────────────────────────────────────────
-_active_engine    = DEFAULT_ENGINE
-_active_assistant = "nova"
+_state_lock = threading.Lock()
+_active_engine: str = DEFAULT_ENGINE
+_active_assistant: str = "nova"
+_routing_mode: str = "smart"   # "smart" | "manual"
+_manual_override: bool = False
 
-def get_engine()    -> str: return _active_engine
-def get_assistant() -> str: return _active_assistant
 
-def set_engine(engine: str) -> None:
-    global _active_engine, _manual_override
+def get_engine() -> str:
+    return _active_engine
+
+
+def get_assistant() -> str:
+    return _active_assistant
+
+
+def get_routing_mode() -> str:
+    return _routing_mode
+
+
+def set_routing_mode(mode: str) -> None:
+    global _routing_mode, _manual_override
+    m = "manual" if (mode or "").lower() == "manual" else "smart"
+    with _state_lock:
+        _routing_mode = m
+        _manual_override = (m == "manual")
+    log.info(f"[Engine] Routing mode -> {m.upper()}")
+
+
+def set_engine(engine: str, manual: bool = True) -> None:
+    global _active_engine, _routing_mode, _manual_override
     if engine in (Engine.GEMINI, Engine.GROQ, Engine.OLLAMA):
-        _active_engine    = engine
-        _manual_override  = True    # user explicitly chose — pause smart routing
-        log.info(f"[Engine] Switched to {engine.upper()} (manual — smart routing paused)")
+        with _state_lock:
+            _active_engine = engine
+            _routing_mode = "manual" if manual else "smart"
+            _manual_override = manual
+        mode_note = "manual — smart routing paused" if manual else "preferred (smart routing active)"
+        log.info(f"[Engine] Engine -> {engine.upper()} ({mode_note})")
+
 
 def set_assistant(name: str) -> None:
     global _active_assistant
     if name.lower() in ("nova", "sora"):
-        _active_assistant = name.lower()
-        clear_history()   # fresh context when switching assistant
-        log.info(f"[Engine] Active assistant → {_active_assistant.upper()} (history cleared)")
+        with _state_lock:
+            _active_assistant = name.lower()
+        clear_history()
+        log.info(f"[Engine] Active assistant -> {_active_assistant.upper()} (history cleared)")
+
 
 def toggle_assistant() -> str:
     new = "sora" if _active_assistant == "nova" else "nova"
@@ -38,18 +80,66 @@ def toggle_assistant() -> str:
     return new
 
 
+# ── Pooled Singleton Clients ───────────────────────────────
+_client_lock = threading.Lock()
+_groq_client = None
+_gemini_client = None
+_ollama_client = None
+
+
+def get_groq_client():
+    """Return shared Groq client instance (HTTP keep-alive pool)."""
+    global _groq_client
+    if not GROQ_API_KEY:
+        raise ValueError("GROQ_API_KEY is not configured.")
+    with _client_lock:
+        if _groq_client is None:
+            from groq import Groq
+            _groq_client = Groq(api_key=GROQ_API_KEY, timeout=20.0)
+        return _groq_client
+
+
+def get_gemini_client():
+    """Return shared Google GenAI client instance."""
+    global _gemini_client
+    if not GEMINI_API_KEY:
+        raise ValueError("GEMINI_API_KEY is not configured.")
+    with _client_lock:
+        if _gemini_client is None:
+            from google import genai
+            _gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+        return _gemini_client
+
+
+def get_ollama_client():
+    """Return shared Ollama client instance."""
+    global _ollama_client
+    with _client_lock:
+        if _ollama_client is None:
+            from ollama import Client as OllamaClient
+            _ollama_client = OllamaClient(host=OLLAMA_HOST)
+        return _ollama_client
+
+
+def reset_clients() -> None:
+    """Clear pooled clients (e.g., if host/keys are reloaded)."""
+    global _groq_client, _gemini_client, _ollama_client
+    with _client_lock:
+        _groq_client = None
+        _gemini_client = None
+        _ollama_client = None
+
+
+def _model_for(key: str, default: str) -> str:
+    val = user_config.get(key, default)
+    return val.strip() if isinstance(val, str) and val.strip() else default
+
+
 # ── Conversation History ────────────────────────────────────
-# Stores last 20 turns (10 user + 10 assistant).
-# Thread-safe — audio loop and CommandWorker both call query().
-
 _history_lock = threading.Lock()
-_conversation_history: deque = deque(maxlen=20)
+_conversation_history: deque[dict] = deque(maxlen=20)
 
-# ── Engine usage stats (current session) ──────────────────
-# Tracks how many calls go to each engine.
-# Lets you verify smart routing is saving Gemini calls.
-_engine_stats: dict = {Engine.GEMINI: 0, Engine.GROQ: 0, Engine.OLLAMA: 0}
-_manual_override: bool = False   # True when user explicitly switches engine
+_engine_stats: dict[str, int] = {Engine.GEMINI: 0, Engine.GROQ: 0, Engine.OLLAMA: 0}
 
 
 def get_engine_stats() -> dict:
@@ -67,235 +157,199 @@ def log_engine_stats() -> None:
         f"Ollama: {_engine_stats[Engine.OLLAMA]}"
     )
 
+
 def add_to_history(role: str, content: str) -> None:
-    """role must be 'user' or 'assistant'."""
     with _history_lock:
         _conversation_history.append({"role": role, "content": content})
+
 
 def get_history() -> list:
     with _history_lock:
         return list(_conversation_history)
 
+
 def clear_history() -> None:
     with _history_lock:
         _conversation_history.clear()
 
+
 def _log_conversation(assistant: str, role: str, content: str, engine: str = "") -> None:
-    """Best-effort persistent logging — never breaks the response flow."""
     try:
         from core.conversation_log import log_message
         log_message(assistant, role, content, engine)
     except Exception as e:
         log.debug(f"[Engine] Conversation log skipped: {e}")
 
+
 # ── Prompt Builders ────────────────────────────────────────
 
-def _build_messages(assistant: str) -> list:
-    """
-    OpenAI-style messages list for Groq and Ollama.
-    The current user turn is already in history when this is called,
-    so history gives us: [...past turns..., current user message].
-    """
-    messages = [{"role": "system", "content": build_prompt(assistant)}]
-    for turn in get_history():
-        messages.append(turn)
+def _build_messages(assistant: str, mode: str = "voice", override_user_text: str | None = None) -> list:
+    messages = [{"role": "system", "content": build_prompt(assistant, mode=mode)}]
+    history = get_history()
+    messages.extend(history)
+    if override_user_text is not None and (not history or history[-1].get("content") != override_user_text):
+        messages.append({"role": "user", "content": override_user_text})
     return messages
 
 
-def _build_gemini_prompt(text: str, assistant: str) -> str:
-    """
-    Text-format prompt for Gemini, with recent history prepended.
-    Excludes the current user message from history (re-appends as 'User: {text}').
-    """
+def _build_gemini_contents(text: str, assistant: str, mode: str = "voice") -> tuple[str, str]:
     history = get_history()
-    past    = history[:-1]        # exclude the current user turn we just added
-    recent  = past[-6:] if past else []   # last 3 exchanges to stay within tokens
-
+    past = history[:-1] if (history and history[-1].get("role") == "user") else history
+    recent = past[-8:] if past else []
+    system_prompt = build_prompt(assistant, mode=mode)
     if not recent:
-        return f"{build_prompt(assistant)}\n\nUser: {text}"
-
-    history_text = "\n".join([
+        return system_prompt, text
+    history_text = "\n".join(
         f"User: {m['content']}" if m["role"] == "user" else f"Assistant: {m['content']}"
         for m in recent
-    ])
-    return f"{build_prompt(assistant)}\n\n{history_text}\nUser: {text}"
+    )
+    return system_prompt, f"{history_text}\n\nUser: {text}"
+
 
 # ── Smart Engine Router ────────────────────────────────────
+_OFFLINE_SIGNALS = (
+    "offline", "local mode", "use local", "go private",
+    "no internet", "use ollama",
+)
+
+_GEMINI_PATTERNS = [
+    re.compile(r"\b(write|create|generate|draft|compose|build)\b"),
+    re.compile(r"\b(explain|analyze|analyse|compare|evaluate|summarize|summarise)\b"),
+    re.compile(r"\b(code|script|program|function|algorithm|debug|fix the)\b"),
+    re.compile(r"\b(essay|letter|email|report|document|story|poem)\b"),
+    re.compile(r"\b(why|how does|what causes|difference between|pros and cons)\b"),
+    re.compile(r"\b(translate|convert|transform|refactor)\b"),
+    re.compile(r"\b(step by step|in detail|thoroughly|in depth|walk me through)\b"),
+    re.compile(r"\b(research|investigate|deep dive|breakdown)\b"),
+]
+
+_GROQ_PATTERNS = [
+    re.compile(r"^(hi|hello|hey|good\s+(morning|evening|night|afternoon))\b"),
+    re.compile(r"^(how are you|what'?s up|how'?s it going|you good)\b"),
+    re.compile(r"^(thanks|thank you|cheers|ok|okay|sure|got it|cool|great|awesome|nice)\b"),
+    re.compile(r"^(tell me a joke|say something|make me laugh|be funny)\b"),
+    re.compile(r"^(who are you|what are you|what can you do|introduce yourself)\b"),
+    re.compile(r"^(yes|no|maybe|definitely|absolutely|of course|certainly)\b"),
+    re.compile(r"^(good job|well done|nice work|perfect|excellent)\b"),
+]
+
 
 def _smart_select_engine(text: str, preferred: str) -> str:
-    """
-    Select the optimal engine for this query.
-
-    Rules (in priority order):
-      1. Explicit offline/local request     → Ollama
-      2. Code / analysis / creation tasks  → Gemini  (needs depth)
-      3. Long queries (> 15 words)          → Gemini  (complexity signal)
-      4. Greetings / short chitchat         → Groq    (fast, saves Gemini quota)
-      5. Short queries (≤ 8 words)          → Groq    (fast enough)
-      6. Everything else                    → user preferred engine
-
-    If user manually switched engine (set_engine() called), returns preferred
-    immediately — manual choice always wins.
-    """
-    import re
-
-    # Manual override — respect user's explicit choice
-    if _manual_override:
+    if _routing_mode == "manual" or _manual_override:
         return preferred
 
     t = text.lower().strip()
-
-    # ── 1. Explicit offline/private → Ollama ──────────────
-    OFFLINE_SIGNALS = ("offline", "local mode", "use local", "go private",
-                       "no internet", "use ollama")
-    if any(k in t for k in OFFLINE_SIGNALS):
+    if any(k in t for k in _OFFLINE_SIGNALS):
         return Engine.OLLAMA
 
-    # ── 2. Complex tasks → Gemini ─────────────────────────
-    GEMINI_PATTERNS = [
-        r"\b(write|create|generate|draft|compose|build)\b",
-        r"\b(explain|analyze|analyse|compare|evaluate|summarize|summarise)\b",
-        r"\b(code|script|program|function|algorithm|debug|fix the)\b",
-        r"\b(essay|letter|email|report|document|story|poem)\b",
-        r"\b(why|how does|what causes|difference between|pros and cons)\b",
-        r"\b(translate|convert|transform|refactor)\b",
-        r"\b(step by step|in detail|thoroughly|in depth|walk me through)\b",
-        r"\b(research|investigate|deep dive|breakdown)\b",
-    ]
-    for pattern in GEMINI_PATTERNS:
-        if re.search(pattern, t):
-            log.debug(f"[SmartRoute] Complex task detected → GEMINI")
+    if any(p.search(t) for p in _GEMINI_PATTERNS):
+        if GEMINI_API_KEY:
+            log.debug("[SmartRoute] Complex task -> GEMINI")
             return Engine.GEMINI
-
-    # ── 3. Long queries → Gemini ──────────────────────────
-    if len(text.split()) > 15:
-        log.debug(f"[SmartRoute] Long query ({len(text.split())} words) → GEMINI")
-        return Engine.GEMINI
-
-    # ── 4. Simple chitchat → Groq ─────────────────────────
-    GROQ_PATTERNS = [
-        r"^(hi|hello|hey|good\s+(morning|evening|night|afternoon))\b",
-        r"^(how are you|what'?s up|how'?s it going|you good)\b",
-        r"^(thanks|thank you|cheers|ok|okay|sure|got it|cool|great|awesome|nice)\b",
-        r"^(tell me a joke|say something|make me laugh|be funny)\b",
-        r"^(who are you|what are you|what can you do|introduce yourself)\b",
-        r"^(yes|no|maybe|definitely|absolutely|of course|certainly)\b",
-        r"^(good job|well done|nice work|perfect|excellent)\b",
-    ]
-    for pattern in GROQ_PATTERNS:
-        if re.search(pattern, t):
-            log.debug(f"[SmartRoute] Chitchat → GROQ")
-            return Engine.GROQ
-
-    # ── 5. Short queries → Groq ───────────────────────────
-    if len(text.split()) <= 8:
-        log.debug(f"[SmartRoute] Short query ({len(text.split())} words) → GROQ")
         return Engine.GROQ
 
-    # ── 6. Default → user preferred ──────────────────────
+    word_count = len(t.split())
+    if word_count > 15 and GEMINI_API_KEY:
+        log.debug(f"[SmartRoute] Long query ({word_count} words) -> GEMINI")
+        return Engine.GEMINI
+
+    if any(p.search(t) for p in _GROQ_PATTERNS) or word_count <= 8:
+        return Engine.GROQ
+
     return preferred
 
-# ── Engine Backends ────────────────────────────────────────
 
-def _query_gemini(text: str, assistant: str) -> str:
-    from google import genai
-    client   = genai.Client(api_key=GEMINI_API_KEY)
+# ── Engine Backends (Non-Streaming) ────────────────────────
+
+def _query_gemini(text: str, assistant: str, mode: str = "voice") -> str:
+    from google.genai import types
+    client = get_gemini_client()
+    sys_prompt, contents = _build_gemini_contents(text, assistant, mode=mode)
+    model = _model_for("ai.gemini_model", GEMINI_MODEL)
     response = client.models.generate_content(
-        model    = GEMINI_MODEL,
-        contents = _build_gemini_prompt(text, assistant),
+        model=model,
+        contents=contents,
+        config=types.GenerateContentConfig(system_instruction=sys_prompt),
     )
-    return response.text.strip()
+    return (response.text or "").strip()
 
 
-def _query_groq(text: str, assistant: str) -> str:
-    from groq import Groq
-    client = Groq(api_key=GROQ_API_KEY)
-    resp   = client.chat.completions.create(
-        model    = GROQ_MODEL,
-        messages = _build_messages(assistant),
+def _groq_kwargs(model: str, max_tokens: int) -> dict:
+    """Configure Groq completion parameters (gives reasoning models like gpt-oss headroom)."""
+    kwargs: dict = {"max_tokens": max_tokens}
+    if "gpt-oss" in (model or "").lower():
+        kwargs["reasoning_effort"] = "low"
+        kwargs["max_tokens"] = max(600, max_tokens)
+    return kwargs
+
+
+def _query_groq(text: str, assistant: str, mode: str = "voice") -> str:
+    client = get_groq_client()
+    model = _model_for("ai.groq_model", GROQ_MODEL)
+    target_tokens = 280 if mode == "voice" else 1400
+    resp = client.chat.completions.create(
+        model=model,
+        messages=_build_messages(assistant, mode=mode, override_user_text=text),
+        **_groq_kwargs(model, target_tokens),
     )
-    return resp.choices[0].message.content.strip()
+    return (resp.choices[0].message.content or "").strip()
 
 
-def _query_ollama(text: str, assistant: str) -> str:
-    from ollama import Client as OllamaClient
-    client = OllamaClient(host=OLLAMA_HOST)
-    resp   = client.chat(
-        model    = OLLAMA_MODEL,
-        messages = _build_messages(assistant),
+def _query_ollama(text: str, assistant: str, mode: str = "voice") -> str:
+    client = get_ollama_client()
+    model = _model_for("ai.ollama_model", OLLAMA_MODEL)
+    resp = client.chat(
+        model=model,
+        messages=_build_messages(assistant, mode=mode, override_user_text=text),
     )
     return resp["message"]["content"].strip()
 
 
-# ── Gemini Vision (no history needed) ─────────────────────
+# ── Engine Backends (Streaming) ────────────────────────────
 
-def query_vision(image_b64: str, prompt: str) -> str:
-    try:
-        from google import genai
-        from google.genai import types
-        import base64
-        client   = genai.Client(api_key=GEMINI_API_KEY)
-        response = client.models.generate_content(
-            model    = GEMINI_MODEL,
-            contents = [
-                types.Part.from_bytes(
-                    data      = base64.b64decode(image_b64),
-                    mime_type = "image/png"
-                ),
-                prompt
-            ]
-        )
-        return response.text.strip()
-    except Exception as e:
-        log.error(f"[Vision Error] {e}")
-        return "Vision analysis failed."
-    
-def query_vision_groq(image_b64: str, prompt: str) -> str:
-    """
-    Vision query using Groq's Llama 4 Scout.
-    Free tier, fast, no Gemini quota consumed.
-    Falls back to Gemini Vision on failure.
-    """
-    from config.settings import GROQ_VISION_MODEL
+def _stream_groq(text: str, assistant: str, mode: str = "voice"):
+    client = get_groq_client()
+    model = _model_for("ai.groq_model", GROQ_MODEL)
+    target_tokens = 280 if mode == "voice" else 1400
+    stream = client.chat.completions.create(
+        model=model,
+        messages=_build_messages(assistant, mode=mode, override_user_text=text),
+        stream=True,
+        **_groq_kwargs(model, target_tokens),
+    )
+    for chunk in stream:
+        delta = chunk.choices[0].delta.content if chunk.choices else None
+        if delta:
+            yield delta
 
-    # ── Try Groq Vision first ──────────────────────────────
-    try:
-        from groq import Groq
-        client = Groq(api_key=GROQ_API_KEY)
-        resp   = client.chat.completions.create(
-            model      = GROQ_VISION_MODEL,
-            messages   = [
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "image_url",
-                            "image_url": {
-                                "url": f"data:image/png;base64,{image_b64}"
-                            },
-                        },
-                        {
-                            "type": "text",
-                            "text": prompt,
-                        },
-                    ],
-                }
-            ],
-            max_tokens = 300,
-        )
-        result = resp.choices[0].message.content.strip()
-        if result:
-            log.info("[Vision] Groq vision used.")
-            return result
-    except Exception as e:
-        log.warning(f"[Vision] Groq vision failed, falling back to Gemini: {e}")
 
-    # ── Fallback to Gemini Vision ──────────────────────────
-    return query_vision(image_b64, prompt)
+def _stream_gemini(text: str, assistant: str, mode: str = "voice"):
+    from google.genai import types
+    client = get_gemini_client()
+    sys_prompt, contents = _build_gemini_contents(text, assistant, mode=mode)
+    model = _model_for("ai.gemini_model", GEMINI_MODEL)
+    for chunk in client.models.generate_content_stream(
+        model=model,
+        contents=contents,
+        config=types.GenerateContentConfig(system_instruction=sys_prompt),
+    ):
+        part = getattr(chunk, "text", None)
+        if part:
+            yield part
 
-# ── Fallback Chain ─────────────────────────────────────────
-# On any failure, tries the next engine automatically.
-# User hears a clean response — never a raw exception string.
+
+def _stream_ollama(text: str, assistant: str, mode: str = "voice"):
+    client = get_ollama_client()
+    model = _model_for("ai.ollama_model", OLLAMA_MODEL)
+    for chunk in client.chat(
+        model=model,
+        messages=_build_messages(assistant, mode=mode, override_user_text=text),
+        stream=True,
+    ):
+        part = chunk.get("message", {}).get("content", "")
+        if part:
+            yield part
+
 
 _FALLBACK_CHAIN = {
     Engine.GEMINI: [Engine.GEMINI, Engine.GROQ,   Engine.OLLAMA],
@@ -309,9 +363,108 @@ _ENGINE_FN = {
     Engine.OLLAMA: _query_ollama,
 }
 
-# ── Raw Query — for code gen, summarization, internal tasks ──
-# No conversation history, no persona, no memory bleed.
-# Use this whenever the AI must return structured output (code, JSON, etc.)
+_STREAM_FN = {
+    Engine.GEMINI: _stream_gemini,
+    Engine.GROQ:   _stream_groq,
+    Engine.OLLAMA: _stream_ollama,
+}
+
+
+# ── Vision & Image Compression ─────────────────────────────
+
+def prepare_image_for_vision(raw_bytes: bytes, max_dim: int = 1600, max_bytes: int = 2_400_000) -> tuple[str, str]:
+    """
+    Downscale and JPEG-compress oversized screenshots/images so vision requests
+    never trigger HTTP 413 Request Entity Too Large and upload quickly.
+    Returns (base64_str, mime_type).
+    """
+    try:
+        from PIL import Image
+        img = Image.open(io.BytesIO(raw_bytes))
+        w, h = img.size
+        needs_resize = max(w, h) > max_dim
+        needs_reencode = len(raw_bytes) > max_bytes or needs_resize or img.mode not in ("RGB", "L")
+        if needs_reencode:
+            if img.mode != "RGB":
+                img = img.convert("RGB")
+            if needs_resize:
+                img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            quality = 85
+            img.save(buf, format="JPEG", quality=quality, optimize=True)
+            while buf.tell() > max_bytes and quality > 50:
+                quality -= 10
+                buf = io.BytesIO()
+                img.save(buf, format="JPEG", quality=quality, optimize=True)
+            out = buf.getvalue()
+            log.debug(f"[Vision] Compressed image {w}x{h} ({len(raw_bytes)//1024}KB -> {len(out)//1024}KB)")
+            return base64.b64encode(out).decode("utf-8"), "image/jpeg"
+    except Exception as e:
+        log.debug(f"[Vision] Image compression skipped: {e}")
+
+    mime = "image/png" if raw_bytes[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
+    return base64.b64encode(raw_bytes).decode("utf-8"), mime
+
+
+def query_vision(image_b64: str, prompt: str, mime_type: str = "image/png") -> str:
+    try:
+        from google.genai import types
+        raw = base64.b64decode(image_b64)
+        comp_b64, comp_mime = prepare_image_for_vision(raw)
+        client = get_gemini_client()
+        model = _model_for("ai.gemini_model", VISION_MODEL)
+        response = client.models.generate_content(
+            model=model,
+            contents=[
+                types.Part.from_bytes(
+                    data=base64.b64decode(comp_b64),
+                    mime_type=comp_mime or mime_type,
+                ),
+                prompt,
+            ],
+        )
+        return (response.text or "").strip()
+    except Exception as e:
+        log.error(f"[Vision Error] {e}")
+        return "Vision analysis failed."
+
+
+def query_vision_groq(image_b64: str, prompt: str) -> str:
+    """Vision query via Groq with automatic resize/compression and Gemini fallback."""
+    vision_model = _model_for("ai.groq_vision_model", GROQ_VISION_MODEL)
+    raw = base64.b64decode(image_b64)
+    comp_b64, mime_type = prepare_image_for_vision(raw)
+    client = get_groq_client()
+
+    for model in dict.fromkeys([vision_model, GROQ_VISION_MODEL]):
+        try:
+            resp = client.chat.completions.create(
+                model=model,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": f"data:{mime_type};base64,{comp_b64}"},
+                            },
+                            {"type": "text", "text": prompt},
+                        ],
+                    }
+                ],
+                max_tokens=360,
+            )
+            result = (resp.choices[0].message.content or "").strip()
+            if result:
+                log.info(f"[Vision] Groq vision ({model}) used.")
+                return result
+        except Exception as e:
+            log.warning(f"[Vision] Groq vision ({model}) failed: {e}")
+
+    return query_vision(image_b64, prompt)
+
+
+# ── Raw Query (code gen, summarization, structured tasks) ──
 
 _CODE_SYSTEM = (
     "You are an expert software developer and code generator.\n"
@@ -324,51 +477,49 @@ _CODE_SYSTEM = (
     "6. Code must be complete, runnable, and well-commented\n"
 )
 
-def raw_query(prompt: str, system: str = _CODE_SYSTEM, engine: str = None,
-              fallback_order: list = None) -> str:
-    """
-    Direct AI call with custom system prompt.
-    Completely bypasses: conversation history, NOVA persona, user memory.
-    Used for: code generation, document processing, structured output.
 
-    fallback_order: custom engine chain e.g. ["gemini", "ollama"]
-                    overrides the default chain for this call only.
-    """
-    eng   = (engine or _active_engine).lower()
+def raw_query(
+    prompt: str,
+    system: str = _CODE_SYSTEM,
+    engine: str | None = None,
+    fallback_order: list | None = None,
+) -> str:
+    eng = (engine or _active_engine).lower()
     chain = fallback_order if fallback_order else _FALLBACK_CHAIN.get(eng, [eng])
 
     for attempt in chain:
         try:
             if attempt == Engine.GROQ:
-                from groq import Groq
-                client = Groq(api_key=GROQ_API_KEY)
-                resp   = client.chat.completions.create(
-                    model       = GROQ_MODEL,
-                    messages    = [
+                client = get_groq_client()
+                groq_model = _model_for("ai.groq_model", GROQ_MODEL)
+                resp = client.chat.completions.create(
+                    model=groq_model,
+                    messages=[
                         {"role": "system", "content": system},
-                        {"role": "user",   "content": prompt},
+                        {"role": "user", "content": prompt},
                     ],
-                    temperature = 0.2,   # lower = more deterministic code
+                    temperature=0.2,
+                    **_groq_kwargs(groq_model, 1600),
                 )
-                result = resp.choices[0].message.content.strip()
+                result = (resp.choices[0].message.content or "").strip()
 
             elif attempt == Engine.GEMINI:
-                from google import genai
-                client   = genai.Client(api_key=GEMINI_API_KEY)
+                from google.genai import types
+                client = get_gemini_client()
                 response = client.models.generate_content(
-                    model    = GEMINI_MODEL,
-                    contents = f"{system}\n\n{prompt}",
+                    model=_model_for("ai.gemini_model", GEMINI_MODEL),
+                    contents=prompt,
+                    config=types.GenerateContentConfig(system_instruction=system),
                 )
-                result = response.text.strip()
+                result = (response.text or "").strip()
 
             elif attempt == Engine.OLLAMA:
-                from ollama import Client as OllamaClient
-                client = OllamaClient(host=OLLAMA_HOST)
-                resp   = client.chat(
-                    model    = OLLAMA_MODEL,
-                    messages = [
+                client = get_ollama_client()
+                resp = client.chat(
+                    model=_model_for("ai.ollama_model", OLLAMA_MODEL),
+                    messages=[
                         {"role": "system", "content": system},
-                        {"role": "user",   "content": prompt},
+                        {"role": "user", "content": prompt},
                     ],
                 )
                 result = resp["message"]["content"].strip()
@@ -387,61 +538,169 @@ def raw_query(prompt: str, system: str = _CODE_SYSTEM, engine: str = None,
 
     return ""
 
-# ── Main Query Entry Point ─────────────────────────────────
 
-def query(text: str, assistant: str = None, engine: str = None,
-          skip_history: bool = False) -> str:
-    asst      = (assistant or _active_assistant).lower()
-    preferred = (engine    or _active_engine).lower()
+# ── Main Query Entry Points ────────────────────────────────
 
-    # ── Smart engine selection ─────────────────────────────
-    eng = _smart_select_engine(text, preferred)
+def _log_engine_error(attempt: str, err: str) -> None:
+    if "prepayment credits are depleted" in err or (
+        "billing" in err.lower() and "RESOURCE_EXHAUSTED" in err
+    ):
+        log.error(
+            "[Engine] GEMINI billing: prepayment credits depleted. "
+            "Falling back to next engine."
+        )
+    else:
+        log.error(f"[Engine] {attempt.upper()} failed: {err}")
 
-    # Step 1 — record user turn (skip for internal action handler calls)
+
+def query_with_meta(
+    text: str,
+    assistant: str | None = None,
+    engine: str | None = None,
+    skip_history: bool = False,
+    mode: str = "voice",
+) -> tuple[str, str]:
+    """Query the best/selected engine with fallback. Returns (response_text, engine_used)."""
+    asst = (assistant or _active_assistant).lower()
+    preferred = (engine or _active_engine).lower()
+    eng = engine.lower() if engine else _smart_select_engine(text, preferred)
+
     if not skip_history:
         add_to_history("user", text)
         _log_conversation(asst, "user", text)
 
-    # Track usage stats
     if eng in _engine_stats:
         _engine_stats[eng] += 1
 
     if eng != preferred:
-        log.info(f"[Engine] {preferred.upper()} → {eng.upper()} (smart route) | {text[:50]}")
+        log.info(f"[Engine] {preferred.upper()} -> {eng.upper()} (smart route) | {text[:50]}")
     else:
-        log.info(f"[Engine] {eng.upper()} | {asst.upper()} ← {text[:60]}")
+        log.info(f"[Engine] {eng.upper()} | {asst.upper()} <- {text[:60]}")
 
-    # Step 2 — try preferred engine, fall back on failure
-    response = None
+    response = ""
+    used_engine = eng
     for attempt in _FALLBACK_CHAIN.get(eng, [eng]):
         try:
-            fn     = _ENGINE_FN.get(attempt)
-            result = fn(text, asst)
+            fn = _ENGINE_FN.get(attempt)
+            if not fn:
+                continue
+            result = fn(text, asst, mode=mode)
             if result and result.strip():
                 if attempt != eng:
                     log.warning(f"[Engine] Fell back to {attempt.upper()}")
-                response = result
+                response = result.strip()
+                used_engine = attempt
                 break
         except Exception as e:
-            err = str(e)
-            if "prepayment credits are depleted" in err or (
-                "billing" in err.lower() and "RESOURCE_EXHAUSTED" in err
-            ):
-                log.error(
-                    f"[Engine] GEMINI billing: prepayment credits depleted. "
-                    f"Visit https://aistudio.google.com to recharge. "
-                    f"Falling back to next engine."
-                )
-            else:
-                log.error(f"[Engine] {attempt.upper()} failed: {e}")
+            _log_engine_error(attempt, str(e))
             continue
 
     if not response:
         response = "I am having trouble connecting right now. Please try again."
 
-# Step 3 — record assistant response (skip for internal calls)
+    perf.mark("llm")
+
     if not skip_history:
         add_to_history("assistant", response)
-        _log_conversation(asst, "assistant", response, eng)
+        _log_conversation(asst, "assistant", response, used_engine)
 
+    return response, used_engine
+
+
+def query(
+    text: str,
+    assistant: str | None = None,
+    engine: str | None = None,
+    skip_history: bool = False,
+    mode: str = "voice",
+) -> str:
+    """Backward-compatible wrapper returning only the response text."""
+    response, _ = query_with_meta(
+        text, assistant=assistant, engine=engine, skip_history=skip_history, mode=mode
+    )
     return response
+
+
+_SENTENCE_END_RE = re.compile(r"^(.*?[.!?])\s+(.*)$", re.DOTALL)
+
+
+def stream_query(
+    text: str,
+    on_sentence: Callable[[str], None] | None = None,
+    assistant: str | None = None,
+    engine: str | None = None,
+    skip_history: bool = False,
+    mode: str = "voice",
+) -> tuple[str, str]:
+    """
+    Stream LLM tokens and invoke on_sentence() as complete clauses/sentences arrive.
+    Falls back cleanly if a provider fails before producing output.
+    Returns (full_response, engine_used).
+    """
+    asst = (assistant or _active_assistant).lower()
+    preferred = (engine or _active_engine).lower()
+    eng = engine.lower() if engine else _smart_select_engine(text, preferred)
+
+    if not skip_history:
+        add_to_history("user", text)
+        _log_conversation(asst, "user", text)
+
+    if eng in _engine_stats:
+        _engine_stats[eng] += 1
+
+    log.info(f"[Engine:Stream] {eng.upper()} | {asst.upper()} <- {text[:60]}")
+
+    full_response = ""
+    used_engine = eng
+
+    for attempt in _FALLBACK_CHAIN.get(eng, [eng]):
+        stream_fn = _STREAM_FN.get(attempt)
+        if not stream_fn:
+            continue
+        buffer = ""
+        collected: list[str] = []
+        try:
+            for token in stream_fn(text, asst, mode=mode):
+                collected.append(token)
+                buffer += token
+                if on_sentence:
+                    while True:
+                        m = _SENTENCE_END_RE.match(buffer)
+                        if not m:
+                            break
+                        sentence, rest = m.group(1).strip(), m.group(2)
+                        if len(sentence) < 35:
+                            break
+                        on_sentence(sentence)
+                        buffer = rest
+            full_response = "".join(collected).strip()
+            if full_response:
+                if on_sentence and buffer.strip():
+                    on_sentence(buffer.strip())
+                if attempt != eng:
+                    log.warning(f"[Engine:Stream] Fell back to {attempt.upper()}")
+                used_engine = attempt
+                break
+        except Exception as e:
+            _log_engine_error(attempt, str(e))
+            if collected:
+                # Already emitted partial speech — return what we got cleanly
+                if on_sentence and buffer.strip():
+                    on_sentence(buffer.strip())
+                full_response = "".join(collected).strip()
+                used_engine = attempt
+                break
+            continue
+
+    if not full_response:
+        full_response = "I am having trouble connecting right now. Please try again."
+        if on_sentence:
+            on_sentence(full_response)
+
+    perf.mark("llm")
+
+    if not skip_history:
+        add_to_history("assistant", full_response)
+        _log_conversation(asst, "assistant", full_response, used_engine)
+
+    return full_response, used_engine

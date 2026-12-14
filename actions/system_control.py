@@ -2,14 +2,59 @@
 import os
 import re
 import time
+import shutil
 import subprocess
 import datetime
+import winreg
+from pathlib import Path
 import psutil
 import pyautogui
 import pyperclip
 import screen_brightness_control as sbc
 from core.voice import speak
 from core.logger import log
+
+_APP_CACHE: dict[str, str] = {}
+
+
+def _resolve_windows_app(app_name: str) -> str | None:
+    """Resolve installed Windows app via PATH, Registry App Paths, or Start Menu shortcuts."""
+    key = app_name.lower().strip()
+    if key in _APP_CACHE:
+        return _APP_CACHE[key]
+
+    # 1. Executable on PATH
+    found = shutil.which(key) or shutil.which(f"{key}.exe")
+    if found:
+        _APP_CACHE[key] = found
+        return found
+
+    # 2. Windows Registry App Paths
+    for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        for exe_name in (f"{key}.exe", key):
+            try:
+                subkey = rf"Software\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}"
+                with winreg.OpenKey(root, subkey) as reg:
+                    val, _ = winreg.QueryValueEx(reg, "")
+                    if val and os.path.exists(val.strip('"')):
+                        _APP_CACHE[key] = val.strip('"')
+                        return _APP_CACHE[key]
+            except OSError:
+                continue
+
+    # 3. Start Menu .lnk shortcuts
+    start_dirs = [
+        Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+        Path(os.environ.get("PROGRAMDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+    ]
+    for base in start_dirs:
+        if not base.exists():
+            continue
+        for lnk in base.rglob("*.lnk"):
+            if key in lnk.stem.lower():
+                _APP_CACHE[key] = str(lnk)
+                return _APP_CACHE[key]
+    return None
 
 # ── App registry ───────────────────────────────────────────
 # exe       = direct executable (must be in PATH)
@@ -76,25 +121,36 @@ def _open_via_windows_search(app_name: str) -> None:
 def _open_app(app_name: str, exe: str) -> None:
     try:
         if exe == "search":
-            _open_via_windows_search(app_name)
+            resolved = _resolve_windows_app(app_name)
+            if resolved:
+                os.startfile(resolved)
+                log.info(f"[System] Direct launch {app_name} -> {resolved}")
+            else:
+                _open_via_windows_search(app_name)
 
         elif exe.startswith("start "):
             result = subprocess.run(exe, shell=True, capture_output=True, text=True)
             if result.returncode != 0:
-                # shell "start X" failed — fall back to Windows search
-                log.warning(f"[System] 'start' failed for {app_name}, trying Windows search")
-                _open_via_windows_search(app_name)
+                resolved = _resolve_windows_app(app_name)
+                if resolved:
+                    os.startfile(resolved)
+                else:
+                    log.warning(f"[System] 'start' failed for {app_name}, trying Windows search")
+                    _open_via_windows_search(app_name)
 
         elif exe.endswith(":"):
             os.startfile(exe)
 
         else:
-            # Direct exe — fall back to Windows search on failure
             try:
                 subprocess.Popen(exe, shell=True)
             except Exception:
-                log.warning(f"[System] Direct exe failed for {app_name}, trying Windows search")
-                _open_via_windows_search(app_name)
+                resolved = _resolve_windows_app(app_name)
+                if resolved:
+                    os.startfile(resolved)
+                else:
+                    log.warning(f"[System] Direct exe failed for {app_name}, trying Windows search")
+                    _open_via_windows_search(app_name)
 
     except Exception as e:
         log.error(f"[App Open Error] {app_name}: {e}")
@@ -135,18 +191,22 @@ def _extract_level(command: str) -> int | None:
 def _set_volume_exact(level: int) -> None:
     try:
         import comtypes
-        comtypes.CoInitialize()   # required per-thread for pycaw — fixes silent COM failures
+        comtypes.CoInitialize()
     except Exception:
-        pass   # already initialized on this thread
+        pass
 
     try:
-        from ctypes import cast, POINTER
-        from comtypes import CLSCTX_ALL
-        from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
-        devices   = AudioUtilities.GetSpeakers()
-        interface = devices.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
-        volume    = cast(interface, POINTER(IAudioEndpointVolume))
-        volume.SetMasterVolumeLevelScalar(level / 100, None)
+        from pycaw.pycaw import AudioUtilities
+        devices = AudioUtilities.GetSpeakers()
+        if hasattr(devices, "EndpointVolume"):
+            devices.EndpointVolume.SetMasterVolumeLevelScalar(level / 100.0, None)
+        else:
+            from ctypes import cast, POINTER
+            from comtypes import CLSCTX_ALL
+            from pycaw.pycaw import IAudioEndpointVolume
+            interface = devices.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
+            volume = cast(interface, POINTER(IAudioEndpointVolume))
+            volume.SetMasterVolumeLevelScalar(level / 100.0, None)
         log.info(f"[Volume] Set to {level}% via pycaw")
     except Exception as e:
         log.warning(f"[Volume] pycaw failed ({e}), using keypress fallback")
@@ -220,11 +280,13 @@ def handle_system(command: str) -> bool:
     # ── Screenshot ──
     if "screenshot" in c or "capture screen" in c:
         try:
-            desktop = os.path.expanduser("~/Desktop")
+            from core.storage import get_windows_folder
+            desktop = get_windows_folder("desktop")
             fname   = f"NOVA_Screenshot_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
-            fpath   = os.path.join(desktop, fname)
-            pyautogui.screenshot(fpath)
+            fpath   = desktop / fname
+            pyautogui.screenshot(str(fpath))
             speak("Screenshot saved to your desktop.")
+            log.info(f"[Screenshot] Saved: {fpath}")
         except Exception as e:
             log.error(f"[Screenshot Error] {e}")
             speak("Couldn't take the screenshot.")
@@ -270,15 +332,20 @@ def handle_system(command: str) -> bool:
         return True
 
     # ── Open known app (APPS registry) ──
-    for app_name, exe in APPS.items():
-        if app_name in c:
-            speak(f"Opening {app_name}.")
-            try:
-                _open_app(app_name, exe)
-            except Exception as e:
-                speak(f"Couldn't open {app_name}.")
-                log.error(f"[App Error] {app_name}: {e}")
-            return True
+    # Require explicit app-launch intent (or standalone app name) so phrases
+    # like "build calculator in python" don't launch calc.exe.
+    has_launch_verb = bool(re.match(r"^(?:open|launch|start|run|hope\s+and)\b", c))
+    is_exact_app = c.strip(".,!?") in APPS
+    if has_launch_verb or is_exact_app:
+        for app_name, exe in APPS.items():
+            if re.search(r"\b" + re.escape(app_name) + r"\b", c):
+                speak(f"Opening {app_name}.")
+                try:
+                    _open_app(app_name, exe)
+                except Exception as e:
+                    speak(f"Couldn't open {app_name}.")
+                    log.error(f"[App Error] {app_name}: {e}")
+                return True
 
     # ── Open known website ──
     import webbrowser
@@ -300,21 +367,25 @@ def handle_system(command: str) -> bool:
             webbrowser.open(url)
             return True
 
-    # ── Open ANY app via Windows search (catch-all) ──
-    # Catches "open [anything not in the lists above]"
+    # ── Open ANY app via direct resolution / Windows search ──
     open_match = re.match(r"^(?:open|launch|start)\s+(.+)$", c)
     if open_match:
         app_query = open_match.group(1).strip()
-        # Skip if it's a file/folder operation (handled by file_manager)
         skip_words = ("file", "folder", "document", "my ", "the ")
-        if not any(app_query.startswith(w) for w in skip_words):
-            speak(f"Searching for {app_query}.")
+        is_web_target = bool(re.search(r"\b(website|site|webpage)\b|\.(com|org|net|in|io|ai|dev)\b", app_query))
+        if not is_web_target and not any(app_query.startswith(w) for w in skip_words):
+            speak(f"Opening {app_query}.")
             try:
-                _open_via_windows_search(app_query)
-                log.info(f"[System] Opened via Windows search: {app_query}")
+                resolved = _resolve_windows_app(app_query)
+                if resolved:
+                    os.startfile(resolved)
+                    log.info(f"[System] Direct launch: {app_query} -> {resolved}")
+                else:
+                    _open_via_windows_search(app_query)
+                    log.info(f"[System] Opened via Windows search: {app_query}")
             except Exception as e:
                 speak(f"Couldn't find {app_query}.")
-                log.error(f"[System] Windows search failed for '{app_query}': {e}")
+                log.error(f"[System] App open failed for '{app_query}': {e}")
             return True
 
     return False

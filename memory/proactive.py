@@ -116,14 +116,25 @@ def morning_briefing() -> None:
 
 # ── Scheduler ──────────────────────────────────────────────
 
+def reschedule_briefing(new_time: str) -> None:
+    """Update the daily briefing schedule safely."""
+    try:
+        schedule.clear("briefing")
+        schedule.every().day.at(new_time).do(morning_briefing).tag("briefing")
+        log.info(f"[Briefing] Rescheduled daily at {new_time}")
+    except Exception as e:
+        log.warning(f"[Briefing] Reschedule failed for '{new_time}': {e}")
+
+
 def _scheduler_loop() -> None:
+    from config import user_config
     from config.settings import MORNING_BRIEFING_TIME
-    schedule.every().day.at(MORNING_BRIEFING_TIME).do(morning_briefing)
-    log.info(f"[Briefing] Scheduled daily at {MORNING_BRIEFING_TIME}")
+    brief_time = user_config.get("briefing.time", MORNING_BRIEFING_TIME) or MORNING_BRIEFING_TIME
+    reschedule_briefing(brief_time)
 
     while True:
         schedule.run_pending()
-        time.sleep(30)   # check every 30 seconds — lightweight
+        time.sleep(30)
 
 
 def start_briefing_scheduler() -> None:

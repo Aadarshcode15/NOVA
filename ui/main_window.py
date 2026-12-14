@@ -1,618 +1,1013 @@
 # ui/main_window.py
+"""
+N.O.V.A Command Center Window:
+  - Left Rail: Persona toggle (NOVA/SORA), Live state & active countdown, Smart/Pinned Engine controls, Off-thread SystemMonitor
+  - Center Stage: Compact/Expandable Audio-Reactive Orb + Waveform, Hybrid Rich Conversation Stream, History-aware Composer
+  - Right Workspace Drawer: Live interactive Tasks & Reminders, Journal, Memory & File Context, Macros, and Perf Telemetry
+"""
+import ctypes
+from ctypes import wintypes
 import datetime
-import threading
 from pathlib import Path
-from PyQt6.QtWidgets import (
-    QMainWindow, QWidget, QLabel, QPushButton,
-    QLineEdit, QFileDialog, QScrollArea,
-    QHBoxLayout, QVBoxLayout, QFrame
-)
-from PyQt6.QtCore  import Qt, QTimer, pyqtSignal
+import threading
 
-from ui.styles  import MAIN_STYLESHEET
-from ui.widgets import CircularVisualizer, WaveformBar, SystemMonitor, LogEntry
-from core.voice import on as voice_on, speak, speak_nova, speak_sora, VoiceState
-from core.engine import get_engine, get_assistant, set_engine, set_assistant, Engine
-from config.settings import UI_TITLE, UI_SUBTITLE, UI_WIDTH, UI_HEIGHT
+from PyQt6.QtCore import QAbstractNativeEventFilter, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QKeySequence, QShortcut
+from PyQt6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QPushButton,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
+)
+
+from config import user_config
+from config.settings import APP_VERSION, UI_HEIGHT, UI_TITLE, UI_WIDTH
+from core.command_router import submit_command
+from core.engine import (
+    Engine,
+    get_assistant,
+    get_engine,
+    get_routing_mode,
+    set_assistant,
+    set_engine,
+    set_routing_mode,
+)
+from core.logger import log
+from core.voice import (
+    NovaState,
+    VoiceState,
+    get_active_remaining,
+    get_nova_state,
+    is_muted,
+    on as voice_on,
+    set_muted,
+    speak,
+    speak_nova,
+    speak_sora,
+    stop_speaking,
+    trigger_ptt,
+)
+from ui.styles import PALETTE, accent_for, build_stylesheet, rgba, vector_icon
+from ui.widgets import CircularVisualizer, MessageCard, SystemMonitor, WaveformBar
+from ui.workspace_drawer import WorkspaceDrawer
+
+
+# ── Windows Global Push-to-Talk Hotkey Filter ───────────────
+_WM_HOTKEY = 0x0312
+_MOD_CONTROL = 0x0002
+_MOD_ALT = 0x0001
+_HOTKEY_ID = 0x4E56
+
+_HOTKEY_MAP = {
+    "Ctrl+Space": (_MOD_CONTROL, 0x20),
+    "Alt+Space":  (_MOD_ALT, 0x20),
+    "F8":         (0, 0x77),
+    "F9":         (0, 0x78),
+}
+
+
+class _GlobalHotkeyFilter(QAbstractNativeEventFilter):
+    def __init__(self, on_trigger):
+        super().__init__()
+        self._on_trigger = on_trigger
+
+    def nativeEventFilter(self, eventType, message):
+        try:
+            if eventType == b"windows_generic_MSG":
+                msg = wintypes.MSG.from_address(int(message))
+                if msg.message == _WM_HOTKEY and msg.wParam == _HOTKEY_ID:
+                    self._on_trigger()
+                    return True, 0
+        except Exception:
+            pass
+        return False, 0
+
+
+# ── Composer Input with Up/Down Command History ────────────
+class CommandLineEdit(QLineEdit):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._history: list[str] = []
+        self._hist_idx: int = -1
+
+    def record(self, text: str) -> None:
+        if text and (not self._history or self._history[-1] != text):
+            self._history.append(text)
+            if len(self._history) > 50:
+                self._history.pop(0)
+        self._hist_idx = -1
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Up and self._history:
+            if self._hist_idx == -1:
+                self._hist_idx = len(self._history) - 1
+            elif self._hist_idx > 0:
+                self._hist_idx -= 1
+            self.setText(self._history[self._hist_idx])
+            return
+        if event.key() == Qt.Key.Key_Down and self._history:
+            if self._hist_idx != -1:
+                self._hist_idx += 1
+                if self._hist_idx >= len(self._history):
+                    self._hist_idx = -1
+                    self.clear()
+                else:
+                    self.setText(self._history[self._hist_idx])
+            return
+        super().keyPressEvent(event)
 
 
 class NovaWindow(QMainWindow):
-    sig_log        = pyqtSignal(str, str)
-    sig_state      = pyqtSignal(str)
-    sig_transcript = pyqtSignal(dict)
-    sig_response   = pyqtSignal(dict)
-    sig_nova_mode  = pyqtSignal(str)   # sleep/active mode transitions
+    sig_log          = pyqtSignal(str, str)
+    sig_state        = pyqtSignal(str)
+    sig_transcript   = pyqtSignal(dict)
+    sig_response     = pyqtSignal(dict)
+    sig_nova_mode    = pyqtSignal(str)
+    sig_audio_level  = pyqtSignal(float)
+    sig_open_settings = pyqtSignal()
+    sig_shutdown     = pyqtSignal()
+    sig_reminder_due = pyqtSignal(dict)
 
     def __init__(self):
         super().__init__()
         self.setWindowTitle(UI_TITLE)
-        self.resize(UI_WIDTH, UI_HEIGHT)
-        self.setMinimumSize(1200, 760)
-        self.setStyleSheet(MAIN_STYLESHEET)
-        self._uploaded_file = None
-        self._muted   = False
-        self._tray    = None
-        self._build_ui()
-        self._start_clock()
-        self._register_voice_callbacks()
-        self.sig_log.connect(self._append_log)
-        self.sig_state.connect(self._on_state)
-        self.sig_transcript.connect(lambda d: self._append_log(d["who"], d["text"]))
-        self.sig_response.connect(lambda d: self._append_log(d["who"], d["text"]))
-        self.sig_nova_mode.connect(self._on_nova_mode_change)   # runs on Qt main thread ✓
+        self.resize(max(UI_WIDTH, 1360), max(UI_HEIGHT, 840))
+        self.setMinimumSize(1160, 720)
 
-    # ── Root layout ─────────────────────────────────────
-    def _build_ui(self):
-        central = QWidget(); central.setObjectName("centralWidget")
+        self._tray = None
+        self._msg_count = 0
+        self._orb_compact = False
+        self._hotkey_filter = None
+        self._ptt_shortcut = None
+        self._last_greet_hour = -1
+
+        from core.voice import get_state
+        self._build_ui()
+        self._apply_persona_theme(get_assistant())
+        self._on_state(get_state())
+        self._start_timers()
+        self._connect_signals()
+        self._register_voice_callbacks()
+        self._setup_hotkeys()
+
+        from actions.reminder import on_reminder_due
+        on_reminder_due(lambda rem: self.sig_reminder_due.emit(rem))
+
+    def attach_tray(self, tray) -> None:
+        self._tray = tray
+
+    # ── UI Construction ─────────────────────────────────────
+    def _build_ui(self) -> None:
+        central = QWidget()
+        central.setObjectName("centralWidget")
         self.setCentralWidget(central)
         outer = QVBoxLayout(central)
-        outer.setContentsMargins(0, 0, 0, 0); outer.setSpacing(0)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
-        content = QWidget()
-        content_lay = QHBoxLayout(content)
-        content_lay.setContentsMargins(0, 0, 0, 0); content_lay.setSpacing(0)
-        content_lay.addWidget(self._build_left())
+        body = QWidget()
+        body_lay = QHBoxLayout(body)
+        body_lay.setContentsMargins(0, 0, 0, 0)
+        body_lay.setSpacing(0)
+        body_lay.addWidget(self._build_left_rail())
 
         right_col = QWidget()
-        right_col_lay = QVBoxLayout(right_col)
-        right_col_lay.setContentsMargins(0, 0, 0, 0); right_col_lay.setSpacing(0)
-        right_col_lay.addWidget(self._build_topbar())
+        rc_lay = QVBoxLayout(right_col)
+        rc_lay.setContentsMargins(0, 0, 0, 0)
+        rc_lay.setSpacing(0)
+        rc_lay.addWidget(self._build_topbar())
 
-        mid_row = QWidget()
-        mid_lay = QHBoxLayout(mid_row)
-        mid_lay.setContentsMargins(0, 0, 0, 0); mid_lay.setSpacing(0)
+        mid = QWidget()
+        mid_lay = QHBoxLayout(mid)
+        mid_lay.setContentsMargins(0, 0, 0, 0)
+        mid_lay.setSpacing(0)
         mid_lay.addWidget(self._build_center(), 1)
-        mid_lay.addWidget(self._build_right())
-        right_col_lay.addWidget(mid_row, 1)
 
-        content_lay.addWidget(right_col, 1)
-        outer.addWidget(content, 1)
+        self._drawer = WorkspaceDrawer()
+        self._drawer.request_command.connect(self._submit_text_command)
+        self._drawer.request_upload.connect(self._on_upload)
+        self._drawer.request_clear_file.connect(self._on_clear_file)
+        mid_lay.addWidget(self._drawer)
+
+        rc_lay.addWidget(mid, 1)
+        body_lay.addWidget(right_col, 1)
+        outer.addWidget(body, 1)
         outer.addWidget(self._build_bottombar())
 
-    # ── LEFT PANEL ───────────────────────────────────────
-    def _build_left(self):
-        p = QWidget(); p.setObjectName("leftPanel"); p.setFixedWidth(280)
+    # ── Left Rail ───────────────────────────────────────────
+    def _build_left_rail(self) -> QWidget:
+        p = QWidget()
+        p.setObjectName("leftPanel")
+        p.setFixedWidth(268)
         lay = QVBoxLayout(p)
-        lay.setContentsMargins(18, 18, 18, 16); lay.setSpacing(14)
+        lay.setContentsMargins(16, 16, 16, 14)
+        lay.setSpacing(12)
 
-        header = QHBoxLayout(); header.setSpacing(10)
-        icon_wrap = QFrame(); icon_wrap.setFixedSize(44, 44)
-        icon_wrap.setStyleSheet("background:#00d4ff14; border:1px solid #00d4ff55; border-radius:10px;")
-        icon_lay = QVBoxLayout(icon_wrap); icon_lay.setContentsMargins(0,0,0,0)
-        icon_glyph = QLabel("◢◤")
-        icon_glyph.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        icon_glyph.setStyleSheet("color:#00d4ff; font-size:14px; font-weight:bold;")
-        icon_lay.addWidget(icon_glyph)
-        header.addWidget(icon_wrap)
+        # Brand
+        header = QHBoxLayout()
+        header.setSpacing(10)
+        badge = QFrame()
+        badge.setFixedSize(40, 40)
+        badge.setStyleSheet(
+            f"background-color:{rgba(PALETTE['nova'], 0.12)}; border:1px solid {rgba(PALETTE['nova'], 0.45)}; border-radius:10px;"
+        )
+        bl = QVBoxLayout(badge)
+        bl.setContentsMargins(0, 0, 0, 0)
+        b_lbl = QLabel("N")
+        b_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        b_lbl.setStyleSheet(f"color:{PALETTE['nova']}; font-size:17px; font-weight:800;")
+        bl.addWidget(b_lbl)
+        self._brand_badge = badge
+        self._brand_glyph = b_lbl
 
-        title_col = QVBoxLayout(); title_col.setSpacing(0)
-        t1 = QLabel("N.O.V.A"); t1.setObjectName("brandTitle")
-        t2 = QLabel("NEURAL OPERATIVE\nVIRTUAL ASSISTANT"); t2.setObjectName("brandSubtitle")
-        title_col.addWidget(t1); title_col.addWidget(t2)
-        header.addLayout(title_col); header.addStretch()
+        t_col = QVBoxLayout()
+        t_col.setSpacing(1)
+        t1 = QLabel("N.O.V.A")
+        t1.setObjectName("brandTitle")
+        t2 = QLabel("NEURAL OPERATIVE ASSISTANT")
+        t2.setObjectName("brandSubtitle")
+        t_col.addWidget(t1)
+        t_col.addWidget(t2)
+        header.addWidget(badge)
+        header.addLayout(t_col)
+        header.addStretch()
         lay.addLayout(header)
 
-        lay.addWidget(self._section_label("◈  SYSTEM STATUS"))
-        self._sys_mon = SystemMonitor()
-        lay.addWidget(self._sys_mon)
-        lay.addWidget(self._divider())
-
-        lay.addWidget(self._section_label("◈  CURRENT STATE"))
-        state_row = QHBoxLayout(); state_row.setSpacing(10)
-        self._state_icon = QLabel("∿")
-        self._state_icon.setStyleSheet("color:#00d4ff; font-size:20px;")
-        state_col = QVBoxLayout(); state_col.setSpacing(0)
+        # Voice State + Active Countdown
+        lay.addWidget(self._section_label("VOICE STATE"))
+        state_box = QFrame()
+        state_box.setObjectName("drawerCard")
+        sb_lay = QVBoxLayout(state_box)
+        sb_lay.setContentsMargins(10, 8, 10, 8)
+        sb_lay.setSpacing(3)
         self._state_lbl = QLabel("LISTENING")
-        self._state_lbl.setStyleSheet("color:#00d4ff; font-size:16px; font-weight:800; letter-spacing:1px;")
-        self._state_sub = QLabel("NOVA-M ACTIVE")
-        self._state_sub.setStyleSheet("color:#3c5a70; font-size:8px; letter-spacing:1px;")
-        state_col.addWidget(self._state_lbl); state_col.addWidget(self._state_sub)
-        state_row.addWidget(self._state_icon); state_row.addLayout(state_col); state_row.addStretch()
-        lay.addLayout(state_row)
+        self._state_lbl.setStyleSheet(f"color:{PALETTE['nova']}; font-size:15px; font-weight:800; letter-spacing:1px;")
+        self._state_sub = QLabel("Active — 5:00 remaining")
+        self._state_sub.setStyleSheet(f"color:{PALETTE['text_muted']}; font-size:10.5px;")
+        sb_lay.addWidget(self._state_lbl)
+        sb_lay.addWidget(self._state_sub)
+        lay.addWidget(state_box)
 
-        lay.addWidget(self._section_label("AI ENGINE"))
-        self._btn_gemini = self._eng_btn("GEMINI", Engine.GEMINI)
-        self._btn_groq   = self._eng_btn("GROQ",   Engine.GROQ)
-        self._btn_ollama = self._eng_btn("OLLAMA", Engine.OLLAMA)
-        lay.addWidget(self._btn_gemini); lay.addWidget(self._btn_groq); lay.addWidget(self._btn_ollama)
+        # AI Engine & Smart Routing
+        eng_head = QHBoxLayout()
+        eng_head.addWidget(self._section_label("AI ENGINE"))
+        eng_head.addStretch()
+        self._route_pill = QPushButton("SMART AUTO")
+        self._route_pill.setFixedHeight(22)
+        self._route_pill.setToolTip("Toggle between Smart Auto-Routing and Manual Pinning")
+        self._route_pill.clicked.connect(self._toggle_routing_mode)
+        eng_head.addWidget(self._route_pill)
+        lay.addLayout(eng_head)
+
+        self._btn_gemini = self._eng_btn("GEMINI 2.5 FLASH", Engine.GEMINI)
+        self._btn_groq = self._eng_btn("GROQ FAST", Engine.GROQ)
+        self._btn_ollama = self._eng_btn("OLLAMA LOCAL", Engine.OLLAMA)
+        lay.addWidget(self._btn_groq)
+        lay.addWidget(self._btn_gemini)
+        lay.addWidget(self._btn_ollama)
         self._refresh_engine_btns()
+
         lay.addWidget(self._divider())
 
-        self._nav_chat  = self._nav_item("💬  CHAT")
-        self._nav_files = self._nav_item("📁  FILES")
-        self._log_count = 0
-        self._nav_log   = self._nav_item("☰  ACTIVITY LOG", badge="0")
-        self._log_badge = self._nav_log._badge_lbl
-        self._nav_settings = self._nav_item("⚙  SETTINGS")
+        # Navigation
+        self._nav_chat = self._nav_item("Chat Focus", "chat")
+        self._nav_files = self._nav_item("Upload File", "folder")
+        self._nav_history = self._nav_item("History Search", "history")
+        self._nav_settings = self._nav_item("Settings", "settings")
         self._nav_chat.clicked.connect(lambda: self._cmd.setFocus())
         self._nav_files.clicked.connect(self._on_upload)
-        self._nav_log.clicked.connect(self._open_history)
+        self._nav_history.clicked.connect(self._open_history)
         self._nav_settings.clicked.connect(self._open_settings)
-        for w in (self._nav_chat, self._nav_files, self._nav_log, self._nav_settings):
-            lay.addWidget(w)
+        for btn in (self._nav_chat, self._nav_files, self._nav_history, self._nav_settings):
+            lay.addWidget(btn)
+
+        lay.addWidget(self._divider())
+
+        # System Telemetry (off-thread)
+        lay.addWidget(self._section_label("SYSTEM TELEMETRY"))
+        self._sys_mon = SystemMonitor()
+        lay.addWidget(self._sys_mon)
 
         lay.addStretch()
-        self._sora_btn = QPushButton("⟳  SWITCH TO SORA")
+
+        self._sora_btn = QPushButton("Switch to SORA")
         self._sora_btn.setObjectName("outlineBtn")
         self._sora_btn.setFixedHeight(34)
         self._sora_btn.clicked.connect(self._toggle_assistant)
         lay.addWidget(self._sora_btn)
         return p
 
-    # ── TOP BAR ──────────────────────────────────────────
-    def _build_topbar(self):
-        bar = QWidget(); bar.setObjectName("topBar"); bar.setFixedHeight(64)
-        lay = QHBoxLayout(bar); lay.setContentsMargins(24, 0, 20, 0); lay.setSpacing(14)
+    # ── Top Bar ─────────────────────────────────────────────
+    def _build_topbar(self) -> QWidget:
+        bar = QWidget()
+        bar.setObjectName("topBar")
+        bar.setFixedHeight(60)
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(20, 0, 18, 0)
+        lay.setSpacing(12)
 
-        status_dot = QLabel("●"); status_dot.setStyleSheet("color:#00d4ff; font-size:13px;")
-        lay.addWidget(status_dot)
+        self._top_dot = QLabel("●")
+        self._top_dot.setStyleSheet(f"color:{PALETTE['nova']}; font-size:12px;")
+        lay.addWidget(self._top_dot)
 
-        greet_col = QVBoxLayout(); greet_col.setSpacing(2)
-        self._greeting_lbl = QLabel("Good evening, Operator.")
+        greet_col = QVBoxLayout()
+        greet_col.setSpacing(1)
+        self._greeting_lbl = QLabel("Ready.")
         self._greeting_lbl.setObjectName("greetingLabel")
-        status_row = QHBoxLayout(); status_row.setSpacing(6)
-        self._status_text = QLabel("NOVA is listening and ready.")
+        self._status_text = QLabel("Listening for voice or typed commands.")
         self._status_text.setObjectName("statusLabel")
-        self._status_dot2 = QLabel("●")
-        self._status_dot2.setStyleSheet("color:#22c55e; font-size:8px;")
-        status_row.addWidget(self._status_text); status_row.addWidget(self._status_dot2); status_row.addStretch()
-        greet_col.addWidget(self._greeting_lbl); greet_col.addLayout(status_row)
-        lay.addLayout(greet_col); lay.addStretch()
+        greet_col.addWidget(self._greeting_lbl)
+        greet_col.addWidget(self._status_text)
+        lay.addLayout(greet_col)
+        lay.addStretch()
 
-        time_col = QVBoxLayout(); time_col.setSpacing(0)
+        time_col = QVBoxLayout()
+        time_col.setSpacing(0)
         time_col.setAlignment(Qt.AlignmentFlag.AlignRight)
-        self._clock = QLabel("00:00:00"); self._clock.setObjectName("clockLabel")
+        self._clock = QLabel("00:00:00")
+        self._clock.setObjectName("clockLabel")
         self._clock.setAlignment(Qt.AlignmentFlag.AlignRight)
-        self._date = QLabel("—"); self._date.setObjectName("dateLabel")
+        self._date = QLabel("—")
+        self._date.setObjectName("dateLabel")
         self._date.setAlignment(Qt.AlignmentFlag.AlignRight)
-        time_col.addWidget(self._clock); time_col.addWidget(self._date)
+        time_col.addWidget(self._clock)
+        time_col.addWidget(self._date)
         lay.addLayout(time_col)
 
-        bell_btn = self._icon_btn("🔔"); bell_btn.clicked.connect(self._open_history)
-        settings_btn = self._icon_btn("⚙"); settings_btn.clicked.connect(self._open_settings)
-        fs_btn = self._icon_btn("⛶"); fs_btn.clicked.connect(self._toggle_fs)
-        for b in (bell_btn, settings_btn, fs_btn):
+        brief_btn = self._icon_btn("sun", "Run Morning Briefing")
+        brief_btn.clicked.connect(lambda: self._submit_text_command("morning briefing"))
+        drawer_btn = self._icon_btn("chat", "Toggle Workspace Drawer")
+        drawer_btn.clicked.connect(self._toggle_drawer)
+        hist_btn = self._icon_btn("history", "Conversation History")
+        hist_btn.clicked.connect(self._open_history)
+        sett_btn = self._icon_btn("settings", "Settings")
+        sett_btn.clicked.connect(self._open_settings)
+        fs_btn = self._icon_btn("fullscreen", "Fullscreen (F11)")
+        fs_btn.clicked.connect(self._toggle_fs)
+
+        for b in (brief_btn, drawer_btn, hist_btn, sett_btn, fs_btn):
             lay.addWidget(b)
         return bar
 
-    def _icon_btn(self, glyph: str) -> QPushButton:
-        btn = QPushButton(glyph)
-        btn.setObjectName("iconButton")
-        btn.setFixedSize(36, 36)
-        return btn
-
-    # ── CENTER PANEL ─────────────────────────────────────
-    def _build_center(self):
-        p = QWidget(); p.setObjectName("centerPanel")
+    # ── Center Stage (Orb + Conversation Stream + Composer) ─
+    def _build_center(self) -> QWidget:
+        p = QWidget()
+        p.setObjectName("centerPanel")
         lay = QVBoxLayout(p)
-        lay.setContentsMargins(30, 20, 30, 20); lay.setSpacing(14)
+        lay.setContentsMargins(20, 14, 20, 14)
+        lay.setSpacing(10)
 
+        # Interactive Orb + Voice Controls Card
+        orb_card = QFrame()
+        orb_card.setObjectName("drawerCard")
+        orb_lay = QVBoxLayout(orb_card)
+        orb_lay.setContentsMargins(14, 10, 14, 10)
+        orb_lay.setSpacing(6)
+
+        orb_top = QHBoxLayout()
         self._vis = CircularVisualizer()
-        lay.addWidget(self._vis, 1, Qt.AlignmentFlag.AlignCenter)
+        orb_top.addWidget(self._vis, 1)
 
-        input_row = QHBoxLayout(); input_row.setSpacing(10)
-        self._cmd = QLineEdit()
-        self._cmd.setObjectName("commandInput")
-        self._cmd.setPlaceholderText("Type a command or question...")
-        self._cmd.returnPressed.connect(self._on_send)
-        input_row.addWidget(self._cmd, 1)
-        send_btn = QPushButton("➤")
-        send_btn.setObjectName("sendButton")
-        send_btn.setFixedSize(46, 46)
-        send_btn.clicked.connect(self._on_send)
-        input_row.addWidget(send_btn)
-        lay.addLayout(input_row)
-
-        qa_row = QHBoxLayout(); qa_row.setSpacing(10)
-        qa1 = QPushButton("📊  Summarize System")
-        qa2 = QPushButton("📂  Open Recent Files")
-        qa3 = QPushButton("🌐  Check Network")
-        qa4 = QPushButton("🩺  Run Diagnostics")
-        for b in (qa1, qa2, qa3, qa4):
-            b.setObjectName("quickAction"); b.setFixedHeight(40)
-            qa_row.addWidget(b)
-        qa1.clicked.connect(self._quick_summarize_system)
-        qa2.clicked.connect(self._on_upload)
-        qa3.clicked.connect(self._quick_check_network)
-        qa4.clicked.connect(self._quick_run_diagnostics)
-        lay.addLayout(qa_row)
+        # Compact toggle button in corner of orb panel
+        self._orb_size_btn = QPushButton("Compact")
+        self._orb_size_btn.setObjectName("secondaryBtn")
+        self._orb_size_btn.setFixedHeight(26)
+        self._orb_size_btn.clicked.connect(self._toggle_orb_size)
+        orb_top.addWidget(self._orb_size_btn, 0, Qt.AlignmentFlag.AlignTop)
+        orb_lay.addLayout(orb_top)
 
         self._wave = WaveformBar()
-        lay.addWidget(self._wave)
+        orb_lay.addWidget(self._wave)
 
-        self._mic_btn = QPushButton("🎤  MICROPHONE ACTIVE")
+        # Voice control strip
+        ctrl_row = QHBoxLayout()
+        ctrl_row.setSpacing(8)
+
+        self._mic_btn = QPushButton("Mic Active (F4)")
+        self._mic_btn.setIcon(vector_icon("mic", "#4ade80", 14))
         self._mic_btn.setObjectName("micPill")
-        self._mic_btn.setFixedHeight(38)
+        self._mic_btn.setFixedHeight(32)
         self._mic_btn.clicked.connect(self._on_mute)
-        mic_row = QHBoxLayout()
-        mic_row.addStretch(); mic_row.addWidget(self._mic_btn); mic_row.addStretch()
-        lay.addLayout(mic_row)
-        return p
 
-    # ── RIGHT PANEL ──────────────────────────────────────
-    def _build_right(self):
-        p = QWidget(); p.setObjectName("rightPanel"); p.setFixedWidth(340)
-        lay = QVBoxLayout(p)
-        lay.setContentsMargins(18, 18, 18, 18); lay.setSpacing(10)
+        self._ptt_btn = QPushButton("Push-to-Talk")
+        self._ptt_btn.setIcon(vector_icon("bolt", PALETTE["nova"], 14))
+        self._ptt_btn.setObjectName("primaryBtn")
+        self._ptt_btn.setFixedHeight(32)
+        self._ptt_btn.clicked.connect(trigger_ptt)
 
-        log_header = QHBoxLayout()
-        log_title = QLabel("▲  ACTIVITY LOG")
-        log_title.setStyleSheet("color:#c5dce8; font-size:11px; font-weight:700; letter-spacing:1px;")
-        clear_btn = QPushButton("CLEAR")
-        clear_btn.setObjectName("clearBtn")
-        clear_btn.setFixedSize(54, 22)
-        clear_btn.clicked.connect(self._clear_log)
-        log_header.addWidget(log_title); log_header.addStretch(); log_header.addWidget(clear_btn)
-        lay.addLayout(log_header)
+        self._stop_btn = QPushButton("Stop Speaking")
+        self._stop_btn.setIcon(vector_icon("stop", PALETTE["warning"], 13))
+        self._stop_btn.setObjectName("stopSpeakBtn")
+        self._stop_btn.setFixedHeight(32)
+        self._stop_btn.clicked.connect(stop_speaking)
+        self._stop_btn.setVisible(False)
 
-        self._log_scroll = QScrollArea()
-        self._log_scroll.setWidgetResizable(True)
-        self._log_container = QWidget()
-        self._log_lay = QVBoxLayout(self._log_container)
-        self._log_lay.setSpacing(2)
-        self._log_lay.addStretch()
-        self._log_scroll.setWidget(self._log_container)
-        lay.addWidget(self._log_scroll, 1)
-
-        view_full = QPushButton("VIEW FULL LOG  ⤴")
-        view_full.setObjectName("outlineBtn")
-        view_full.setFixedHeight(28)
-        view_full.clicked.connect(self._open_history)
-        lay.addWidget(view_full)
-        lay.addWidget(self._divider())
-
-        lay.addWidget(self._section_label("FILE UPLOAD"))
-        self._upload_btn = QPushButton(
-            "⬆\n\nDrop files here or click to browse\nImages · Video · Audio · PDF · Docs · Code"
+        self._speak_typed_cb = QCheckBox("Speak typed replies")
+        self._speak_typed_cb.setChecked(bool(user_config.get("voice.speak_typed_responses", False)))
+        self._speak_typed_cb.toggled.connect(
+            lambda checked: user_config.set_value("voice.speak_typed_responses", checked)
         )
-        self._upload_btn.setObjectName("uploadZone")
-        self._upload_btn.setFixedHeight(110)
-        self._upload_btn.clicked.connect(self._on_upload)
-        lay.addWidget(self._upload_btn)
 
-        self._upload_lbl = QLabel("No file loaded")
-        self._upload_lbl.setStyleSheet("color:#3c5a70; font-size:9px;")
-        self._upload_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lay.addWidget(self._upload_lbl)
+        ctrl_row.addWidget(self._mic_btn)
+        ctrl_row.addWidget(self._ptt_btn)
+        ctrl_row.addWidget(self._stop_btn)
+        ctrl_row.addStretch()
+        ctrl_row.addWidget(self._speak_typed_cb)
+        orb_lay.addLayout(ctrl_row)
+        lay.addWidget(orb_card)
+
+        # Conversation Feed
+        feed_head = QHBoxLayout()
+        feed_lbl = self._section_label("CONVERSATION STREAM")
+        self._msg_badge = QLabel("0 messages")
+        self._msg_badge.setStyleSheet(f"color:{PALETTE['text_dim']}; font-size:10px;")
+        clear_btn = QPushButton("Clear")
+        clear_btn.setObjectName("secondaryBtn")
+        clear_btn.setFixedHeight(24)
+        clear_btn.clicked.connect(self._clear_log)
+        feed_head.addWidget(feed_lbl)
+        feed_head.addSpacing(8)
+        feed_head.addWidget(self._msg_badge)
+        feed_head.addStretch()
+        feed_head.addWidget(clear_btn)
+        lay.addLayout(feed_head)
+
+        self._chat_scroll = QScrollArea()
+        self._chat_scroll.setWidgetResizable(True)
+        self._chat_container = QWidget()
+        self._chat_lay = QVBoxLayout(self._chat_container)
+        self._chat_lay.setContentsMargins(2, 4, 6, 4)
+        self._chat_lay.setSpacing(8)
+        self._chat_lay.addStretch()
+        self._chat_scroll.setWidget(self._chat_container)
+        lay.addWidget(self._chat_scroll, 1)
+
+        # Attached File Chip (hidden until a file is loaded)
+        self._file_chip = QFrame()
+        self._file_chip.setObjectName("fileChip")
+        self._file_chip.setVisible(False)
+        fc_lay = QHBoxLayout(self._file_chip)
+        fc_lay.setContentsMargins(10, 5, 8, 5)
+        self._file_chip_lbl = QLabel("")
+        self._file_chip_lbl.setStyleSheet(f"color:{PALETTE['nova']}; font-size:11px; font-weight:600;")
+        fc_clear = QPushButton()
+        fc_clear.setIcon(vector_icon("close", PALETTE["text_muted"], 12))
+        fc_clear.setObjectName("iconButton")
+        fc_clear.setFixedSize(20, 20)
+        fc_clear.setToolTip("Detach file")
+        fc_clear.clicked.connect(self._on_clear_file)
+        fc_lay.addWidget(self._file_chip_lbl, 1)
+        fc_lay.addWidget(fc_clear)
+        lay.addWidget(self._file_chip)
+
+        # Quick Actions Row
+        qa_row = QHBoxLayout()
+        qa_row.setSpacing(8)
+        for label, fn in [
+            ("System Summary", lambda: self._quick_summarize_system()),
+            ("Check Weather", lambda: self._submit_text_command("what's the weather")),
+            ("Clipboard", lambda: self._submit_text_command("see the clipboard")),
+            ("Diagnostics", lambda: self._quick_run_diagnostics()),
+        ]:
+            b = QPushButton(label)
+            b.setObjectName("quickAction")
+            b.setFixedHeight(30)
+            b.clicked.connect(fn)
+            qa_row.addWidget(b)
+        lay.addLayout(qa_row)
+
+        # Composer Bar
+        input_row = QHBoxLayout()
+        input_row.setSpacing(8)
+        upload_icon_btn = self._icon_btn("folder", "Attach File (or drag & drop)")
+        upload_icon_btn.setFixedSize(42, 42)
+        upload_icon_btn.clicked.connect(self._on_upload)
+
+        self._cmd = CommandLineEdit()
+        self._cmd.setObjectName("commandInput")
+        self._cmd.setPlaceholderText("Ask anything, give a command, or press Up for previous commands...")
+        self._cmd.returnPressed.connect(self._on_send)
+
+        self._send_btn = QPushButton()
+        self._send_btn.setIcon(vector_icon("send", PALETTE["nova"], 16))
+        self._send_btn.setObjectName("sendButton")
+        self._send_btn.setFixedSize(46, 42)
+        self._send_btn.clicked.connect(self._on_send)
+
+        input_row.addWidget(upload_icon_btn)
+        input_row.addWidget(self._cmd, 1)
+        input_row.addWidget(self._send_btn)
+        lay.addLayout(input_row)
         return p
 
-    # ── BOTTOM BAR ───────────────────────────────────────
-    def _build_bottombar(self):
-        bar = QWidget(); bar.setObjectName("bottomBar"); bar.setFixedHeight(34)
-        lay = QHBoxLayout(bar); lay.setContentsMargins(20, 0, 20, 0)
+    # ── Bottom Bar ──────────────────────────────────────────
+    def _build_bottombar(self) -> QWidget:
+        bar = QWidget()
+        bar.setObjectName("bottomBar")
+        bar.setFixedHeight(30)
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(18, 0, 18, 0)
 
-        left = QHBoxLayout(); left.setSpacing(10)
-        v_lbl = QLabel("NOVA Core v5.3"); v_lbl.setStyleSheet("color:#3c5a70; font-size:9px;")
-        sec_lbl = QLabel("✓ Sec Cleared"); sec_lbl.setStyleSheet("color:#22c55e; font-size:9px; font-weight:700;")
-        left.addWidget(v_lbl); left.addWidget(sec_lbl)
-        lay.addLayout(left); lay.addStretch()
+        v_lbl = QLabel(f"N.O.V.A Core v{APP_VERSION}")
+        v_lbl.setStyleSheet(f"color:{PALETTE['text_dim']}; font-size:10px;")
+        self._bottom_mode_lbl = QLabel("Hybrid Voice/Chat")
+        self._bottom_mode_lbl.setStyleSheet(f"color:{PALETTE['success']}; font-size:10px; font-weight:600;")
 
-        brand = QLabel("▲  AADARSH LABS")
-        brand.setStyleSheet("color:#3c5a70; font-size:9px; font-weight:700; letter-spacing:2px;")
-        lay.addWidget(brand); lay.addStretch()
+        lay.addWidget(v_lbl)
+        lay.addSpacing(12)
+        lay.addWidget(self._bottom_mode_lbl)
+        lay.addStretch()
 
-        secure_lbl = QLabel("●  SECURE  🔒")
-        secure_lbl.setStyleSheet("color:#22c55e; font-size:9px; font-weight:700;")
-        lay.addWidget(secure_lbl)
+        ptt_hint = QLabel(f"PTT Hotkey: {user_config.get('voice.ptt_hotkey', 'Ctrl+Space')}   |   F4: Mute   |   F11: Fullscreen")
+        ptt_hint.setStyleSheet(f"color:{PALETTE['text_dim']}; font-size:10px;")
+        self._bottom_hint = ptt_hint
+        lay.addWidget(ptt_hint)
         return bar
 
-    # ── Helpers ──────────────────────────────────────────
+    # ── Widget Factories ────────────────────────────────────
     def _section_label(self, text: str) -> QLabel:
-        lbl = QLabel(text); lbl.setObjectName("sectionHeader")
+        lbl = QLabel(text)
+        lbl.setObjectName("sectionHeader")
         return lbl
 
     def _divider(self) -> QFrame:
-        f = QFrame(); f.setFrameShape(QFrame.Shape.HLine)
-        f.setStyleSheet("background:#122638; max-height:1px; border:none;")
+        f = QFrame()
+        f.setFrameShape(QFrame.Shape.HLine)
+        f.setStyleSheet(f"background:{PALETTE['border_soft']}; max-height:1px; border:none;")
         return f
 
-    def _nav_item(self, text: str, badge: str = None) -> QPushButton:
+    def _icon_btn(self, icon_name: str, tooltip: str) -> QPushButton:
         btn = QPushButton()
+        btn.setIcon(vector_icon(icon_name, PALETTE["text_muted"], 15))
+        btn.setToolTip(tooltip)
+        btn.setObjectName("iconButton")
+        btn.setFixedSize(34, 34)
+        return btn
+
+    def _nav_item(self, text: str, icon_name: str) -> QPushButton:
+        btn = QPushButton(f"  {text}")
+        btn.setIcon(vector_icon(icon_name, PALETTE["text_muted"], 14))
         btn.setObjectName("navItem")
-        btn.setFixedHeight(34)
-        row = QHBoxLayout(btn)
-        row.setContentsMargins(10, 0, 10, 0)
-        lbl = QLabel(text)
-        lbl.setStyleSheet("font-size:11px; font-weight:600; background:transparent; color:#5a7a90;")
-        row.addWidget(lbl); row.addStretch()
-        btn._badge_lbl = None
-        if badge is not None:
-            badge_lbl = QLabel(badge)
-            badge_lbl.setFixedSize(22, 16)
-            badge_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            badge_lbl.setStyleSheet(
-                "background:#00d4ff22; border:1px solid #00d4ff55; border-radius:8px;"
-                "color:#00d4ff; font-size:8px; font-weight:700;"
-            )
-            row.addWidget(badge_lbl)
-            btn._badge_lbl = badge_lbl
+        btn.setFixedHeight(32)
         return btn
 
     def _eng_btn(self, label: str, engine_val: str) -> QPushButton:
-        btn = QPushButton(f"○  {label}")
-        btn.setFixedHeight(32)
+        btn = QPushButton(label)
+        btn.setFixedHeight(31)
         btn.clicked.connect(lambda _, e=engine_val: self._on_engine(e))
         return btn
 
-    def _refresh_engine_btns(self):
+    # ── Theme & State Updates ───────────────────────────────
+    def _apply_persona_theme(self, assistant: str) -> None:
+        asst = (assistant or "nova").lower()
+        accent = accent_for(asst)
+        self.setStyleSheet(build_stylesheet(asst))
+        self._brand_badge.setStyleSheet(
+            f"background-color:{rgba(accent, 0.12)}; border:1px solid {rgba(accent, 0.45)}; border-radius:10px;"
+        )
+        self._brand_glyph.setText("N" if asst == "nova" else "S")
+        self._brand_glyph.setStyleSheet(f"color:{accent}; font-size:17px; font-weight:800;")
+        self._ptt_btn.setIcon(vector_icon("bolt", accent, 14))
+        self._send_btn.setIcon(vector_icon("send", accent, 16))
+        self._vis.set_assistant(asst)
+        self._wave.set_assistant(asst)
+        self._drawer.set_assistant(asst)
+        self._sora_btn.setText("Switch to N.O.V.A" if asst == "sora" else "Switch to S.O.R.A")
+        self._refresh_engine_btns()
+
+    def _refresh_engine_btns(self) -> None:
         eng = get_engine()
+        mode = get_routing_mode()
+        accent = accent_for(get_assistant())
+        if mode == "smart":
+            self._route_pill.setText("SMART AUTO")
+            self._route_pill.setStyleSheet(
+                f"background-color:{rgba(accent, 0.15)}; border:1px solid {rgba(accent, 0.48)}; border-radius:5px;"
+                f"color:{accent}; font-size:9px; font-weight:700; padding:0 7px;"
+            )
+        else:
+            self._route_pill.setText("PINNED")
+            self._route_pill.setStyleSheet(
+                f"background-color:{rgba(PALETTE['warning'], 0.15)}; border:1px solid {rgba(PALETTE['warning'], 0.48)}; border-radius:5px;"
+                f"color:{PALETTE['warning']}; font-size:9px; font-weight:700; padding:0 7px;"
+            )
+
         mapping = {Engine.GEMINI: self._btn_gemini, Engine.GROQ: self._btn_groq, Engine.OLLAMA: self._btn_ollama}
         for e, btn in mapping.items():
-            label = btn.text().split("  ", 1)[-1]
-            if e == eng:
-                btn.setObjectName("engineRowActive"); btn.setText(f"●  {label}")
-            else:
-                btn.setObjectName("engineRow"); btn.setText(f"○  {label}")
-            btn.style().unpolish(btn); btn.style().polish(btn)
+            btn.setObjectName("engineRowActive" if e == eng else "engineRow")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
 
-    def _register_voice_callbacks(self):
+    # ── Signals & Timers ────────────────────────────────────
+    def _connect_signals(self) -> None:
+        self.sig_log.connect(lambda who, text: self._append_card(who, text))
+        self.sig_state.connect(self._on_state)
+        self.sig_transcript.connect(
+            lambda d: self._append_card(d["who"], d["text"], source=d.get("source", "voice"))
+        )
+        self.sig_response.connect(self._on_response_received)
+        self.sig_nova_mode.connect(self._on_nova_mode_change)
+        self.sig_audio_level.connect(self._on_audio_level)
+        self.sig_open_settings.connect(self._open_settings)
+        self.sig_shutdown.connect(self.force_quit)
+        self.sig_reminder_due.connect(self._on_reminder_due)
+
+    def _register_voice_callbacks(self) -> None:
         voice_on("state_change", lambda s: self.sig_state.emit(s))
         voice_on("transcript",   lambda d: self.sig_transcript.emit(d))
         voice_on("response",     lambda d: self.sig_response.emit(d))
+        voice_on("nova_state",   lambda s: self.sig_nova_mode.emit(s))
+        voice_on("audio_level",  lambda lvl: self.sig_audio_level.emit(lvl))
+        voice_on("open_settings", lambda _=None: self.sig_open_settings.emit())
+        voice_on("shutdown",     lambda _=None: self.sig_shutdown.emit())
 
-    def _start_clock(self):
-        t = QTimer(self); t.timeout.connect(self._tick_clock); t.start(1000)
+    def _start_timers(self) -> None:
+        self._clock_timer = QTimer(self)
+        self._clock_timer.timeout.connect(self._tick_clock)
+        self._clock_timer.start(1000)
         self._tick_clock()
 
-    def _tick_clock(self):
-        n = datetime.datetime.now()
-        self._clock.setText(n.strftime("%H:%M:%S"))
-        self._date.setText(n.strftime("%a, %d %b %Y"))
-        self._update_greeting()
+    def _tick_clock(self) -> None:
+        now = datetime.datetime.now()
+        self._clock.setText(now.strftime("%H:%M:%S"))
+        self._date.setText(now.strftime("%a, %d %b %Y"))
+        if now.hour != self._last_greet_hour:
+            self._last_greet_hour = now.hour
+            self._update_greeting(now.hour)
+        self._update_countdown()
 
-    def _update_greeting(self):
-        hour = datetime.datetime.now().hour
-        if hour < 12:   greet = "Good morning, Boss!"
-        elif hour < 17: greet = "Good afternoon, Boss!"
-        else:           greet = "Good evening, Boss!"
-        self._greeting_lbl.setText(greet)
+    def _update_greeting(self, hour: int) -> None:
+        if hour < 12:
+            prefix = "Good morning"
+        elif hour < 17:
+            prefix = "Good afternoon"
+        else:
+            prefix = "Good evening"
+        try:
+            from memory.proactive import _get_user_name
+            name = _get_user_name()
+        except Exception:
+            name = ""
+        self._greeting_lbl.setText(f"{prefix}, {name}." if name else f"{prefix}.")
 
-    # ── Activity log ──────────────────────────────────────
-    def _append_log(self, who, text):
-        entry = LogEntry(who, text)
-        self._log_lay.insertWidget(self._log_lay.count() - 1, entry)
-        self._log_count += 1
-        if self._log_badge:
-            self._log_badge.setText(str(self._log_count))
-        QTimer.singleShot(10, lambda: self._log_scroll.verticalScrollBar().setValue(
-            self._log_scroll.verticalScrollBar().maximum()
-        ))
-        while self._log_lay.count() > 101:
-            item = self._log_lay.takeAt(0)
+    def _update_countdown(self) -> None:
+        if is_muted():
+            self._state_sub.setText("Microphone muted")
+            return
+        if get_nova_state() == NovaState.ACTIVE:
+            rem = get_active_remaining()
+            self._state_sub.setText(f"Active — {rem // 60}:{rem % 60:02d} until sleep")
+        else:
+            self._state_sub.setText("Sleeping — say 'Nova' or press PTT")
+
+    def _setup_hotkeys(self) -> None:
+        hotkey_str = user_config.get("voice.ptt_hotkey", "Ctrl+Space") or "Ctrl+Space"
+        if self._ptt_shortcut:
+            self._ptt_shortcut.setKey(QKeySequence())
+            self._ptt_shortcut.deleteLater()
+        self._ptt_shortcut = QShortcut(QKeySequence(hotkey_str), self)
+        self._ptt_shortcut.activated.connect(trigger_ptt)
+        self._ptt_btn.setText(f"Push-to-Talk ({hotkey_str})")
+        self._bottom_hint.setText(f"PTT Hotkey: {hotkey_str}   |   F4: Mute   |   F11: Fullscreen")
+
+        # Global Windows RegisterHotKey so PTT works even in tray/background
+        app = QApplication.instance()
+        try:
+            user32 = ctypes.windll.user32
+            user32.UnregisterHotKey(None, _HOTKEY_ID)
+            mods, vk = _HOTKEY_MAP.get(hotkey_str, (_MOD_CONTROL, 0x20))
+            if user32.RegisterHotKey(None, _HOTKEY_ID, mods, vk):
+                if self._hotkey_filter is None:
+                    self._hotkey_filter = _GlobalHotkeyFilter(trigger_ptt)
+                    app.installNativeEventFilter(self._hotkey_filter)
+        except Exception as e:
+            log.debug(f"[Hotkey] Global registration skipped: {e}")
+
+    # ── Conversation Stream ─────────────────────────────────
+    def _append_card(self, who: str, text: str, source: str = "", engine: str = "") -> None:
+        card = MessageCard(
+            who=who,
+            text=text,
+            source=source,
+            engine=engine,
+            on_speak=self._replay_card_tts,
+        )
+        self._chat_lay.insertWidget(self._chat_lay.count() - 1, card)
+        self._msg_count += 1
+        self._msg_badge.setText(f"{self._msg_count} message{'s' if self._msg_count != 1 else ''}")
+
+        while self._chat_lay.count() > 121:
+            item = self._chat_lay.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
 
-    def _clear_log(self):
-        while self._log_lay.count() > 1:
-            item = self._log_lay.takeAt(0)
+        QTimer.singleShot(
+            15,
+            lambda: self._chat_scroll.verticalScrollBar().setValue(
+                self._chat_scroll.verticalScrollBar().maximum()
+            ),
+        )
+
+    def _replay_card_tts(self, text: str, who: str) -> None:
+        from core.voice import speak_tts_chunk
+        speak_tts_chunk(text, who)
+
+    def _clear_log(self) -> None:
+        while self._chat_lay.count() > 1:
+            item = self._chat_lay.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
-        self._log_count = 0
-        if self._log_badge:
-            self._log_badge.setText("0")
+        self._msg_count = 0
+        self._msg_badge.setText("0 messages")
 
-    # ── State ─────────────────────────────────────────────
-    def _on_state(self, state):
-        status_map = {
-            VoiceState.LISTENING: ("LISTENING", "NOVA is listening and ready.", "#00d4ff"),
-            VoiceState.SPEAKING:  ("SPEAKING",  "NOVA is responding.",          "#22c55e"),
-            VoiceState.THINKING:  ("THINKING",  "NOVA is processing...",        "#fbbf24"),
-            VoiceState.IDLE:      ("STANDBY",   "NOVA is on standby.",          "#3c5a70"),
-            VoiceState.SLEEPING:  ("SLEEPING",  "Say 'Nova' to wake up.",       "#fbbf24"),
-        }
-        label, status_text, color = status_map.get(state, ("STANDBY", "NOVA is on standby.", "#3c5a70"))
-        self._state_lbl.setText(label)
-        self._state_lbl.setStyleSheet(f"color:{color}; font-size:16px; font-weight:800; letter-spacing:1px;")
-        self._status_text.setText(status_text)
-        self._status_dot2.setStyleSheet(f"color:{color}; font-size:8px;")
+    def _on_response_received(self, d: dict) -> None:
+        self._append_card(
+            d.get("who", "nova"),
+            d.get("text", ""),
+            source=d.get("source", ""),
+            engine=d.get("engine", ""),
+        )
+        self._drawer.refresh_all()
 
+    # ── Event Handlers ──────────────────────────────────────
+    def _on_audio_level(self, lvl: float) -> None:
+        self._vis.set_audio_level(lvl)
+        self._wave.set_audio_level(lvl)
+
+    def _on_state(self, state: str) -> None:
         asst = get_assistant()
-        self._vis.set_state(state);  self._vis.set_assistant(asst)
-        self._wave.set_state(state); self._wave.set_assistant(asst)
-        self._state_sub.setText("NOVA-M ACTIVE" if asst == "nova" else "SORA-F ACTIVE")
-        self._sora_btn.setText("⟳  SWITCH TO NOVA" if asst == "sora" else "⟳  SWITCH TO SORA")
+        accent = accent_for(asst)
+        name = asst.upper()
+        status_map = {
+            VoiceState.LISTENING: ("LISTENING", f"{name} is listening.", accent),
+            VoiceState.SPEAKING:  ("SPEAKING",  f"{name} is speaking...", PALETTE["success"]),
+            VoiceState.THINKING:  ("THINKING",  f"{name} is processing...", PALETTE["warning"]),
+            VoiceState.IDLE:      ("STANDBY",   f"{name} is on standby.", PALETTE["text_muted"]),
+            VoiceState.SLEEPING:  ("SLEEPING",  "Say 'Nova' or press Push-to-Talk.", PALETTE["warning"]),
+            VoiceState.MUTED:     ("MUTED",     "Microphone is muted.", PALETTE["danger"]),
+        }
+        label, status_text, color = status_map.get(state, ("STANDBY", "Standby.", PALETTE["text_muted"]))
+        self._state_lbl.setText(label)
+        self._state_lbl.setStyleSheet(f"color:{color}; font-size:15px; font-weight:800; letter-spacing:1px;")
+        self._status_text.setText(status_text)
+        self._top_dot.setStyleSheet(f"color:{color}; font-size:12px;")
 
-    # ── Engine ────────────────────────────────────────────
-    def _on_engine(self, engine):
-        set_engine(engine)
+        self._stop_btn.setVisible(state == VoiceState.SPEAKING)
+        self._vis.set_state(state)
+        self._vis.set_assistant(asst)
+        self._wave.set_state(state)
+        self._wave.set_assistant(asst)
+
+        if self._tray:
+            self._tray.set_speaking(state == VoiceState.SPEAKING)
+
+    def _on_nova_mode_change(self, mode: str) -> None:
+        if mode == NovaState.SLEEP:
+            self._on_state(VoiceState.SLEEPING)
+            self._append_card("sys", "Entered sleep mode. Say 'Nova' or press Push-to-Talk to wake.")
+        else:
+            self._on_state(VoiceState.LISTENING)
+        self._update_countdown()
+
+    def _on_reminder_due(self, rem: dict) -> None:
+        msg = rem.get("message", "Reminder")
+        self._append_card("sys", f"Reminder due: {msg}")
+        self._drawer.refresh_all()
+        if self._tray:
+            self._tray.notify("N.O.V.A Reminder", msg)
+
+    def _toggle_routing_mode(self) -> None:
+        new_mode = "manual" if get_routing_mode() == "smart" else "smart"
+        set_routing_mode(new_mode)
+        user_config.set_value("ai.routing_mode", new_mode)
         self._refresh_engine_btns()
-        names = {Engine.GEMINI:"GEMINI", Engine.GROQ:"GROQ", Engine.OLLAMA:"OLLAMA"}
-        self._append_log("sys", f"Engine switched to {names.get(engine, engine)}.")
+        desc = "Smart Auto-Routing enabled." if new_mode == "smart" else f"Pinned to {get_engine().upper()}."
+        self._append_card("sys", desc)
 
-    # ── Toggle assistant ──────────────────────────────────
-    def _toggle_assistant(self):
+    def _on_engine(self, engine: str) -> None:
+        set_engine(engine, manual=True)
+        user_config.set_value("ai.default_engine", engine)
+        user_config.set_value("ai.routing_mode", "manual")
+        self._refresh_engine_btns()
+        self._append_card("sys", f"Engine pinned to {engine.upper()}.")
+
+    def _toggle_assistant(self) -> None:
         if get_assistant() == "nova":
             set_assistant("sora")
-            self._append_log("sys", "Switched to SORA.")
-            speak_sora("SORA online.")
+            self._apply_persona_theme("sora")
+            self._append_card("sys", "Switched persona to SORA.")
+            if user_config.get("voice.speak_typed_responses", False):
+                speak_sora("SORA online.")
         else:
             set_assistant("nova")
-            self._append_log("sys", "Switched to NOVA.")
-            speak_nova("NOVA online.")
-        self._on_state(VoiceState.IDLE)
+            self._apply_persona_theme("nova")
+            self._append_card("sys", "Switched persona to N.O.V.A.")
+            if user_config.get("voice.speak_typed_responses", False):
+                speak_nova("NOVA online.")
 
-    # ── Send text ─────────────────────────────────────────
-    def _on_send(self):
+    def _toggle_orb_size(self) -> None:
+        self._orb_compact = not self._orb_compact
+        self._vis.set_compact(self._orb_compact)
+        self._orb_size_btn.setText("Expand" if self._orb_compact else "Compact")
+
+    def _toggle_drawer(self) -> None:
+        self._drawer.setVisible(not self._drawer.isVisible())
+
+    # ── Text Command Execution ──────────────────────────────
+    def _on_send(self) -> None:
         text = self._cmd.text().strip()
         if not text:
             return
+        self._cmd.record(text)
         self._cmd.clear()
-        self._append_log("user", text)
+        self._submit_text_command(text)
 
-        if self._uploaded_file:
-            text = f"[File: {Path(self._uploaded_file).name}] {text}"
-
+    def _submit_text_command(self, text: str) -> None:
+        self._append_card("user", text, source="text")
         asst = get_assistant()
+        submit_command(asst, text, source="text")
 
-        def _run():
-            from core.command_router import route
-            from core.logger import log
-            try:
-                route(asst, text)
-            except SystemExit:
-                pass
-            except Exception as e:
-                log.error(f"[TextCommand] Route failed for '{text[:40]}': {e}", exc_info=True)
-                from core.voice import speak
-                speak("Something went wrong. Please try again.")
-
-        threading.Thread(target=_run, daemon=True, name="TextCmd").start()
-
-    # ── Upload ────────────────────────────────────────────
-    def _on_upload(self):
+    # ── File Upload ─────────────────────────────────────────
+    def _on_upload(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
-            self, "Upload File", str(Path.home()),
+            self,
+            "Attach File",
+            str(Path.home()),
             "All Files (*.*);;Images (*.jpg *.jpeg *.png *.gif *.bmp *.webp);;"
-            "PDFs (*.pdf);;Code (*.py *.js *.html *.css *.java *.cpp *.ts *.sql);;"
-            "Text (*.txt *.md *.csv *.json)"
+            "PDFs (*.pdf);;Word (*.docx);;Excel (*.xlsx);;"
+            "Code (*.py *.js *.html *.css *.java *.cpp *.ts *.sql);;"
+            "Text (*.txt *.md *.csv *.json)",
         )
         if path:
             self._set_uploaded(path)
 
     def _set_uploaded(self, path: str) -> None:
-        self._uploaded_file = path
         fname = Path(path).name
-        self._upload_lbl.setText(f"✓ {fname}")
-        self._upload_lbl.setStyleSheet("color:#00d4ff; font-size:9px;")
-        self._append_log("sys", f"File loaded: {fname}")
-        self._trigger_file_analysis(path)
+        self._file_chip_lbl.setText(f"Attached: {fname}")
+        self._file_chip.setVisible(True)
+        self._append_card("sys", f"Loaded file: {fname}")
 
-    def _trigger_file_analysis(self, filepath: str) -> None:
-        from actions.file_analyzer import load_and_announce
-        threading.Thread(target=load_and_announce, args=(filepath,), daemon=True, name="FileAnalyzer").start()
+        def _analyze():
+            from actions.file_analyzer import load_and_announce
+            from core.reply_context import ReplyContext, push_reply_context
+            ctx = ReplyContext(
+                source="text",
+                assistant=get_assistant(),
+                speak_enabled=bool(user_config.get("voice.speak_typed_responses", False)),
+            )
+            with push_reply_context(ctx):
+                load_and_announce(path)
 
-    # ── Quick actions (run off-thread to avoid blocking the UI) ──
-    def _quick_summarize_system(self):
-        threading.Thread(target=self._do_summarize_system, daemon=True).start()
+        threading.Thread(target=_analyze, daemon=True, name="FileAnalyzer").start()
 
-    def _do_summarize_system(self):
-        import psutil
-        cpu = psutil.cpu_percent(interval=0.3)
-        mem = psutil.virtual_memory().percent
-        speak(f"System summary: CPU at {int(cpu)} percent, memory at {int(mem)} percent. All systems nominal.")
+    def _on_clear_file(self) -> None:
+        from actions.file_analyzer import clear_active
+        clear_active()
+        self._file_chip.setVisible(False)
+        self._file_chip_lbl.setText("")
+        self._drawer.refresh_all()
 
-    def _quick_check_network(self):
-        threading.Thread(target=self._do_check_network, daemon=True).start()
+    # ── Quick Actions ───────────────────────────────────────
+    def _quick_summarize_system(self) -> None:
+        def _run():
+            import psutil
+            from core.reply_context import ReplyContext, push_reply_context
+            cpu = psutil.cpu_percent(interval=0.25)
+            mem = psutil.virtual_memory().percent
+            ctx = ReplyContext(source="text", assistant=get_assistant(), speak_enabled=bool(user_config.get("voice.speak_typed_responses", False)))
+            with push_reply_context(ctx):
+                speak(f"System summary: CPU at {int(cpu)}%, memory at {int(mem)}%. All systems nominal.")
+        threading.Thread(target=_run, daemon=True).start()
 
-    def _do_check_network(self):
-        import socket
-        try:
-            socket.create_connection(("8.8.8.8", 53), timeout=2)
-            speak("Network connection is stable and active.")
-        except OSError:
-            speak("I couldn't reach the internet. Please check your network connection.")
+    def _quick_run_diagnostics(self) -> None:
+        def _run():
+            import socket
+            import psutil
+            from core.reply_context import ReplyContext, push_reply_context
+            cpu = psutil.cpu_percent(interval=0.25)
+            mem = psutil.virtual_memory().percent
+            disk = psutil.disk_usage("C:\\").percent
+            bat = psutil.sensors_battery()
+            bat_txt = f", battery {int(bat.percent)}%" if bat else ""
+            try:
+                socket.create_connection(("8.8.8.8", 53), timeout=1.5).close()
+                net = "online"
+            except OSError:
+                net = "offline"
+            ctx = ReplyContext(source="text", assistant=get_assistant(), speak_enabled=bool(user_config.get("voice.speak_typed_responses", False)))
+            with push_reply_context(ctx):
+                speak(f"Diagnostics: CPU {int(cpu)}%, RAM {int(mem)}%, disk {int(disk)}% used{bat_txt}, network {net}.")
+        threading.Thread(target=_run, daemon=True).start()
 
-    def _quick_run_diagnostics(self):
-        threading.Thread(target=self._do_run_diagnostics, daemon=True).start()
-
-    def _do_run_diagnostics(self):
-        import psutil
-        cpu  = psutil.cpu_percent(interval=0.3)
-        mem  = psutil.virtual_memory().percent
-        disk = psutil.disk_usage("C:\\").percent
-        bat  = psutil.sensors_battery()
-        bat_txt = f", battery at {int(bat.percent)} percent" if bat else ""
-        speak(
-            f"Diagnostics complete. CPU {int(cpu)} percent, memory {int(mem)} percent, "
-            f"disk {int(disk)} percent used{bat_txt}. No issues detected."
-        )
-
-    # ── Mute ──────────────────────────────────────────────
-    def _on_mute(self):
-        from core.voice import stop_audio_loop, audio_loop
-        self._muted = not self._muted
-        if self._muted:
-            stop_audio_loop()
-            self._mic_btn.setText("🔇  MICROPHONE MUTED")
+    # ── Mute Toggle (thread-safe flag, no duplicate threads) ─
+    def _on_mute(self) -> None:
+        muted = not is_muted()
+        set_muted(muted)
+        if muted:
+            self._mic_btn.setText("Mic Muted (F4)")
+            self._mic_btn.setIcon(vector_icon("mic_off", "#fb7185", 14))
             self._mic_btn.setObjectName("micPillMuted")
-            self._append_log("sys", "Microphone muted.")
+            self._append_card("sys", "Microphone muted.")
         else:
-            threading.Thread(target=audio_loop, daemon=True).start()
-            self._mic_btn.setText("🎤  MICROPHONE ACTIVE")
+            self._mic_btn.setText("Mic Active (F4)")
+            self._mic_btn.setIcon(vector_icon("mic", "#4ade80", 14))
             self._mic_btn.setObjectName("micPill")
-            self._append_log("sys", "Microphone active.")
+            self._append_card("sys", "Microphone active.")
         self._mic_btn.style().unpolish(self._mic_btn)
         self._mic_btn.style().polish(self._mic_btn)
+        if self._tray:
+            self._tray.sync_muted(muted)
+        self._update_countdown()
 
-    # ── Fullscreen ────────────────────────────────────────
-    def _toggle_fs(self):
+    # ── Panels & Window Controls ────────────────────────────
+    def _toggle_fs(self) -> None:
         self.showNormal() if self.isFullScreen() else self.showFullScreen()
 
-    # ── Panels ────────────────────────────────────────────
     def _open_settings(self) -> None:
         from ui.settings_panel import SettingsPanel
-        SettingsPanel(self).exec()
+        dlg = SettingsPanel(self)
+        dlg.settings_applied.connect(self._on_settings_applied)
+        dlg.exec()
+
+    def _on_settings_applied(self, cfg: dict) -> None:
+        self._speak_typed_cb.setChecked(bool(cfg.get("voice", {}).get("speak_typed_responses", False)))
+        self._refresh_engine_btns()
+        self._setup_hotkeys()
+        self._append_card("sys", "Settings updated and applied.")
 
     def _open_history(self) -> None:
         from ui.history_search import HistorySearchPanel
         HistorySearchPanel(self).exec()
 
-    # ── Keys ──────────────────────────────────────────────
-    def keyPressEvent(self, event):
-        if event.key() == Qt.Key.Key_F11: self._toggle_fs()
-        elif event.key() == Qt.Key.Key_F4: self._on_mute()
-        elif event.key() == Qt.Key.Key_Escape and self.isFullScreen(): self.showNormal()
-        else: super().keyPressEvent(event)
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_F11:
+            self._toggle_fs()
+        elif event.key() == Qt.Key.Key_F4:
+            self._on_mute()
+        elif event.key() == Qt.Key.Key_Escape:
+            if self.isFullScreen():
+                self.showNormal()
+            else:
+                stop_speaking()
+        else:
+            super().keyPressEvent(event)
 
-    # ── Close → minimise to tray ──────────────────────────
+    # ── Visibility & Close Lifecycle ────────────────────────
+    def hideEvent(self, event) -> None:
+        self._vis.set_paused(True)
+        self._wave.set_paused(True)
+        super().hideEvent(event)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self.setAcceptDrops(True)
+        self._vis.set_paused(False)
+        self._wave.set_paused(False)
+
+    def dragEnterEvent(self, event) -> None:
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event) -> None:
+        urls = event.mimeData().urls()
+        if urls:
+            local = urls[0].toLocalFile()
+            if local:
+                self._set_uploaded(local)
+
     def closeEvent(self, event) -> None:
-        if self._tray:
+        minimize = bool(user_config.get("general.minimize_to_tray", True))
+        if minimize and self._tray:
             event.ignore()
             self.hide()
-            self._tray.notify("N.O.V.A", "Running in the background.\nDouble-click the tray icon to restore.")
+            self._tray.notify("N.O.V.A", "Running in the background. Double-click the tray icon to restore.")
         else:
+            self._cleanup_before_exit()
             event.accept()
+            QApplication.instance().quit()
 
-    # ── Drag & Drop ───────────────────────────────────────
-    def showEvent(self, e):
-        super().showEvent(e); self.setAcceptDrops(True)
+    def force_quit(self) -> None:
+        self._cleanup_before_exit()
+        QApplication.instance().quit()
 
-    def dragEnterEvent(self, e):
-        if e.mimeData().hasUrls(): e.acceptProposedAction()
-
-    def dropEvent(self, e):
-        urls = e.mimeData().urls()
-        if urls:
-            self._set_uploaded(urls[0].toLocalFile())
-
-    def _register_voice_callbacks(self):
-        voice_on("state_change", lambda s: self.sig_state.emit(s))
-        voice_on("transcript",   lambda d: self.sig_transcript.emit(d))
-        voice_on("response",     lambda d: self.sig_response.emit(d))
-        voice_on("nova_state",   lambda s: self._on_nova_mode_change(s))
-    
-    # REPLACE WITH:
-    def _on_nova_mode_change(self, mode: str) -> None:
-        """
-        Called when NOVA transitions between sleep and active modes.
-        Runs on Qt main thread via sig_nova_mode signal — no QObject crash.
-        """
-        from core.voice import NovaState, VoiceState
-        if mode == NovaState.SLEEP:
-            self.sig_state.emit(VoiceState.SLEEPING)
-            self._state_sub.setText("NOVA-M ACTIVE")
-            self._append_log("sys", "NOVA entering sleep mode.")
-        else:
-            self.sig_state.emit(VoiceState.LISTENING)
-            self._state_sub.setText("NOVA-M ACTIVE")
-            self._append_log("sys", "NOVA activated.")
-
-    def _update_countdown(self) -> None:
-        """Update the sub-label with remaining active time."""
-        from core.voice import _active_until, NovaState, _nova_state
-        if _nova_state != NovaState.ACTIVE:
-            if hasattr(self, "_countdown_timer"):
-                self._countdown_timer.stop()
-            return
-        remaining = max(0, int(_active_until - __import__("time").time()))
-        mins      = remaining // 60
-        secs      = remaining % 60
-        self._state_sub.setText(f"ACTIVE — {mins}:{secs:02d} remaining")
-
-    def _register_voice_callbacks(self):
-        voice_on("state_change", lambda s: self.sig_state.emit(s))
-        voice_on("transcript",   lambda d: self.sig_transcript.emit(d))
-        voice_on("response",     lambda d: self.sig_response.emit(d))
-        # Route through pyqtSignal — ensures _on_nova_mode_change runs on
-        # the Qt main thread, not the audio_loop thread (fixes QObject crash)
-        voice_on("nova_state",   lambda s: self.sig_nova_mode.emit(s))
+    def _cleanup_before_exit(self) -> None:
+        try:
+            from core.voice import clear_callbacks
+            clear_callbacks()
+        except Exception:
+            pass
+        try:
+            ctypes.windll.user32.UnregisterHotKey(None, _HOTKEY_ID)
+        except Exception:
+            pass
+        self._vis.set_paused(True)
+        self._wave.set_paused(True)
+        self._sys_mon.shutdown()

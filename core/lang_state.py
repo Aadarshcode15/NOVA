@@ -1,38 +1,32 @@
 # core/lang_state.py
-# Shared language state — avoids circular imports
+"""Thread-safe shared language state with automatic Indic-mode timeout."""
+import threading
+import time
 from core.logger import log
-_current_lang = "en"
 
 LANG_NAMES = {"en": "English", "hi": "Hindi", "mr": "Marathi"}
 
-def get_lang() -> str:
-    return _current_lang
-
-def set_lang(lang: str) -> None:
-    global _current_lang
-    if lang in LANG_NAMES:
-        _current_lang = lang
-        print(f"[Voice] Language → {LANG_NAMES[lang]}")
-
-# In detect_lang_switch(), the triggers already have "back to english"
-# But add a timeout — if no Hindi/Marathi command in 5 minutes, auto-reset:
-
-# Add to lang_state.py:
-import time
+_lock = threading.Lock()
+_current_lang = "en"
 _lang_set_time: float = 0.0
+_AUTO_RESET_SECS = 300.0
+
 
 def set_lang(lang: str) -> None:
     global _current_lang, _lang_set_time
+    lang = (lang or "").lower()
     if lang in LANG_NAMES:
-        _current_lang = lang
-        _lang_set_time = time.time()
-        print(f"[Voice] Language → {LANG_NAMES[lang]}")
+        with _lock:
+            _current_lang = lang
+            _lang_set_time = time.time()
+        log.info(f"[Voice] Language -> {LANG_NAMES[lang]}")
+
 
 def get_lang() -> str:
-    global _current_lang, _lang_set_time
-    # Auto-reset to English after 5 minutes of inactivity in Indic mode
-    if _current_lang != "en" and _lang_set_time > 0:
-        if time.time() - _lang_set_time > 300:
-            _current_lang = "en"
-            log.info("[Voice] Language auto-reset to English (5min timeout).")
-    return _current_lang
+    global _current_lang
+    with _lock:
+        if _current_lang != "en" and _lang_set_time > 0:
+            if time.time() - _lang_set_time > _AUTO_RESET_SECS:
+                _current_lang = "en"
+                log.info("[Voice] Language auto-reset to English (5min timeout).")
+        return _current_lang

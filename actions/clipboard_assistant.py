@@ -90,9 +90,13 @@ def _handle_follow_up(command: str) -> bool:
                     r    = requests.get(_clipboard_content, timeout=8)
                     from html.parser import HTMLParser
                     class _S(HTMLParser):
-                        parts = []
-                        def handle_data(self, d): self.parts.append(d)
-                    s = _S(); s.feed(r.text)
+                        def __init__(self):
+                            super().__init__()
+                            self.parts = []
+                        def handle_data(self, d):
+                            self.parts.append(d)
+                    s = _S()
+                    s.feed(r.text)
                     page_text = " ".join(s.parts)[:3000]
                     summary   = raw_query(
                         f"Summarize this web page in 3 spoken sentences:\n{page_text}",
@@ -157,9 +161,8 @@ def _handle_follow_up(command: str) -> bool:
     # ── Email follow-ups ──
     if _clipboard_type == "email":
         if "send" in c or "email" in c or "compose" in c:
-            speak(f"Composing email to {_clipboard_content.strip()}.")
-            # Route to email handler
-            from actions.email import _get_gmail_service, _send_email
+            addr = _clipboard_content.strip()
+            speak(f"To compose an email to {addr}, say 'send email to {addr} saying ...'.")
             return True
 
     return False
@@ -210,22 +213,6 @@ def handle_clipboard(command: str) -> bool:
     _clipboard_content       = content
     _clipboard_type          = _detect_type(content)
     _clipboard_last_accessed = _time.time()    # ← start session timer
-
-    # ── Read clipboard ──────────────────────────────────────────
-    try:
-        content = pyperclip.paste()
-    except Exception as e:
-        log.error(f"[Clipboard] Read error: {e}")
-        speak("I couldn't access the clipboard.")
-        return True
-
-    if not content or not content.strip():
-        speak("Your clipboard is empty. Copy something first.")
-        return True
-
-    content = content.strip()
-    _clipboard_content = content
-    _clipboard_type    = _detect_type(content)
 
     preview = content[:80].replace("\n", " ").strip()
 

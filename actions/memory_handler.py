@@ -1,6 +1,4 @@
 # actions/memory_handler.py
-from PIL.Image import item
-
 from core.voice import speak
 from core.logger import log
 from memory.memory_manager import (

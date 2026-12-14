@@ -1,162 +1,44 @@
 # ui/settings_panel.py
+"""Unified themed Settings dialog with live runtime config propagation."""
 import os
-from pathlib import Path
+import sys
+from PyQt6.QtCore import Qt, QTime, pyqtSignal
 from PyQt6.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QTabWidget,
-    QWidget, QLabel, QComboBox, QLineEdit, QCheckBox,
-    QPushButton, QSlider, QFrame, QSizePolicy, QTimeEdit,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QScrollArea,
+    QSlider,
+    QTabWidget,
+    QTimeEdit,
+    QVBoxLayout,
+    QWidget,
 )
-from PyQt6.QtCore import Qt, QTime
-from config.settings import BASE_DIR
 
-
-_STYLE = """
-QDialog {
-    background-color: #08111c;
-    color: #a0cfe0;
-    font-family: 'Courier New', monospace;
-}
-QTabWidget::pane {
-    border: 1px solid #1a3a50;
-    background: #08111c;
-    top: -1px;
-}
-QTabWidget::tab-bar {
-    alignment: left;
-}
-QTabBar {
-    background: #050a10;
-}
-QTabBar::tab {
-    background: #050a10;
-    color: #2a4a5e;
-    border: 1px solid #1a3a50;
-    border-bottom: none;
-    padding: 8px 18px;
-    min-width: 70px;
-    font-family: 'Courier New', monospace;
-    font-size: 10px;
-    letter-spacing: 2px;
-}
-QTabBar::tab:selected {
-    background: #0a1a2e;
-    color: #00c8ff;
-    border-bottom: 2px solid #00c8ff;
-}
-QTabBar::tab:hover { color: #00c8ff88; }
-QLabel {
-    color: #a0cfe0;
-    font-size: 11px;
-    font-family: 'Courier New', monospace;
-}
-QComboBox {
-    background: #040810;
-    border: 1px solid #1a3a50;
-    color: #a0cfe0;
-    padding: 5px 10px;
-    font-family: 'Courier New', monospace;
-    font-size: 11px;
-}
-QComboBox:hover { border: 1px solid #00c8ff55; }
-QComboBox QAbstractItemView {
-    background: #08111c;
-    color: #a0cfe0;
-    selection-background-color: #00c8ff22;
-}
-QLineEdit {
-    background: #040810;
-    border: 1px solid #1a3a50;
-    color: #a0cfe0;
-    padding: 5px 10px;
-    font-family: 'Courier New', monospace;
-    font-size: 11px;
-}
-QLineEdit:focus { border: 1px solid #00c8ff77; }
-QCheckBox {
-    color: #a0cfe0;
-    font-size: 11px;
-    spacing: 8px;
-}
-QCheckBox::indicator {
-    width: 14px; height: 14px;
-    border: 1px solid #1a3a50;
-    background: #040810;
-}
-QCheckBox::indicator:checked {
-    background: #00c8ff;
-    border: 1px solid #00c8ff;
-}
-QSlider::groove:horizontal {
-    background: #1a3a50;
-    height: 4px;
-    border-radius: 2px;
-}
-QSlider::handle:horizontal {
-    background: #00c8ff;
-    width: 14px; height: 14px;
-    margin: -5px 0;
-    border-radius: 7px;
-}
-QSlider::sub-page:horizontal { background: #00c8ff; border-radius: 2px; }
-QPushButton#save {
-    background: #00c8ff22;
-    border: 1px solid #00c8ff66;
-    color: #00c8ff;
-    padding: 8px 24px;
-    font-family: 'Courier New', monospace;
-    font-size: 11px;
-    letter-spacing: 2px;
-    font-weight: bold;
-}
-QPushButton#save:hover { background: #00c8ff44; border: 1px solid #00c8ff; }
-QPushButton#cancel {
-    background: transparent;
-    border: 1px solid #1a3a50;
-    color: #2a4a5e;
-    padding: 8px 24px;
-    font-family: 'Courier New', monospace;
-    font-size: 11px;
-    letter-spacing: 2px;
-}
-QPushButton#cancel:hover { border: 1px solid #00c8ff55; color: #00c8ff; }
-QPushButton#action {
-    background: transparent;
-    border: 1px solid #1a3a50;
-    color: #a0cfe0;
-    padding: 5px 14px;
-    font-family: 'Courier New', monospace;
-    font-size: 10px;
-}
-QPushButton#action:hover { border: 1px solid #00c8ff55; color: #00c8ff; }
-QTimeEdit {
-    background: #040810;
-    border: 1px solid #1a3a50;
-    color: #a0cfe0;
-    padding: 4px 8px;
-    font-family: 'Courier New', monospace;
-    font-size: 11px;
-}
-"""
+from config.settings import APP_VERSION, BASE_DIR, GEMINI_MODEL, GROQ_INTENT_MODEL, GROQ_MODEL, OLLAMA_MODEL
+from core.engine import get_assistant
+from ui.styles import PALETTE, build_stylesheet
 
 
 class SettingsPanel(QDialog):
+    settings_applied = pyqtSignal(dict)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("N.O.V.A — Settings")
-        self.setMinimumSize(580, 540)
-        self.resize(580, 540)
-        self.setStyleSheet(_STYLE)
-        self.setWindowFlags(
-            Qt.WindowType.Dialog | Qt.WindowType.WindowCloseButtonHint
-        )
+        self.setMinimumSize(640, 600)
+        self.resize(660, 620)
+        self.setStyleSheet(build_stylesheet(get_assistant()))
+        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.WindowCloseButtonHint)
 
         from config.user_config import load
         self._cfg = load()
-
         self._build_ui()
-
-    # ── Build UI ────────────────────────────────────────────
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -164,39 +46,43 @@ class SettingsPanel(QDialog):
         root.setSpacing(0)
 
         header = QWidget()
-        header.setFixedHeight(44)
-        header.setStyleSheet("background:#050a10; border-bottom:1px solid #1a3a50;")
+        header.setObjectName("dialogHeader")
+        header.setFixedHeight(48)
         hl = QHBoxLayout(header)
-        hl.setContentsMargins(16, 0, 16, 0)
-        title = QLabel("⚙  SETTINGS")
-        title.setStyleSheet("color:#00c8ff;font-size:12px;font-weight:bold;letter-spacing:4px;")
+        hl.setContentsMargins(18, 0, 18, 0)
+        title = QLabel("SETTINGS")
+        title.setObjectName("brandTitle")
+        title.setStyleSheet(f"font-size:13px; letter-spacing:3px;")
         hl.addWidget(title)
         hl.addStretch()
         root.addWidget(header)
 
+        body = QWidget()
+        body.setObjectName("dialogBody")
+        body_lay = QVBoxLayout(body)
+        body_lay.setContentsMargins(14, 12, 14, 12)
+        body_lay.setSpacing(0)
+
         self._tabs = QTabWidget()
-        self._tabs.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self._tabs.setDocumentMode(True)
-        self._tabs.setUsesScrollButtons(False)
-        self._tabs.setMovable(False)
-        self._tabs.tabBar().setExpanding(False)
-
-        self._tabs.addTab(self._tab_ai(),      "AI")
-        self._tabs.addTab(self._tab_voice(),   "VOICE")
-        self._tabs.addTab(self._tab_briefing(),"BRIEFING")
-        self._tabs.addTab(self._tab_apikeys(), "API KEYS")
-        self._tabs.addTab(self._tab_general(), "GENERAL")
-
-        root.addWidget(self._tabs, 1)
+        self._tabs.setDocumentMode(False)
+        self._tabs.addTab(self._wrap_scroll(self._tab_ai()), "AI · Models")
+        self._tabs.addTab(self._wrap_scroll(self._tab_voice()), "Voice · Audio")
+        self._tabs.addTab(self._wrap_scroll(self._tab_briefing()), "Briefing")
+        self._tabs.addTab(self._wrap_scroll(self._tab_apikeys()), "API Keys")
+        self._tabs.addTab(self._wrap_scroll(self._tab_general()), "General")
+        body_lay.addWidget(self._tabs)
+        root.addWidget(body, 1)
 
         footer = QWidget()
-        footer.setFixedHeight(56)
-        footer.setStyleSheet("background:#050a10;border-top:1px solid #1a3a50;")
+        footer.setObjectName("dialogFooter")
+        footer.setFixedHeight(58)
         fl = QHBoxLayout(footer)
-        fl.setContentsMargins(16, 0, 16, 0)
+        fl.setContentsMargins(18, 0, 18, 0)
         fl.addStretch()
-        cancel_btn = QPushButton("CANCEL"); cancel_btn.setObjectName("cancel")
-        save_btn   = QPushButton("SAVE & APPLY"); save_btn.setObjectName("save")
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.setObjectName("secondaryBtn")
+        save_btn = QPushButton("Save && Apply")
+        save_btn.setObjectName("primaryBtn")
         cancel_btn.clicked.connect(self.reject)
         save_btn.clicked.connect(self._save_and_apply)
         fl.addWidget(cancel_btn)
@@ -204,181 +90,254 @@ class SettingsPanel(QDialog):
         fl.addWidget(save_btn)
         root.addWidget(footer)
 
-    # ── Tab: AI ─────────────────────────────────────────────
+    def _wrap_scroll(self, content: QWidget) -> QScrollArea:
+        content.setStyleSheet(f"background-color: {PALETTE['bg_rail']};")
+        sc = QScrollArea()
+        sc.setWidgetResizable(True)
+        sc.viewport().setStyleSheet(f"background-color: {PALETTE['bg_rail']};")
+        sc.setWidget(content)
+        return sc
 
+    # ── Tab 1: AI & Models ──────────────────────────────────
     def _tab_ai(self) -> QWidget:
-        w = QWidget(); lay = QVBoxLayout(w)
-        lay.setContentsMargins(20, 20, 20, 20); lay.setSpacing(16)
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(14)
 
-        lay.addWidget(self._section("DEFAULT ENGINE"))
+        ai = self._cfg.get("ai", {})
+
+        lay.addWidget(self._section("ROUTING BEHAVIOR"))
+        self._routing_combo = QComboBox()
+        self._routing_combo.addItem("Smart Auto-Routing (recommended)", "smart")
+        self._routing_combo.addItem("Manual Pin (always use selected engine)", "manual")
+        idx = 0 if ai.get("routing_mode", "smart") == "smart" else 1
+        self._routing_combo.setCurrentIndex(idx)
+        lay.addWidget(self._row("Routing mode", self._routing_combo))
+
         self._engine_combo = QComboBox()
         self._engine_combo.addItems(["groq", "gemini", "ollama"])
-        self._engine_combo.setCurrentText(self._cfg["ai"].get("default_engine", "groq"))
-        lay.addWidget(self._row("Active engine", self._engine_combo))
+        self._engine_combo.setCurrentText(ai.get("default_engine", "groq"))
+        lay.addWidget(self._row("Preferred engine", self._engine_combo))
 
         lay.addWidget(self._divider())
-        lay.addWidget(self._section("OLLAMA LOCAL MODEL"))
-        self._ollama_model = QLineEdit(self._cfg["ai"].get("ollama_model", "gemma3:4b"))
-        self._ollama_model.setPlaceholderText("e.g. gemma3:4b or llama3.2:3b")
-        lay.addWidget(self._row("Model name", self._ollama_model))
+        lay.addWidget(self._section("MODEL SELECTION"))
 
-        note = QLabel("Changes apply immediately. Ollama model requires restart.")
-        note.setStyleSheet("color:#2a4a5e; font-size:9px; letter-spacing:1px;")
+        self._groq_model = QLineEdit(ai.get("groq_model", GROQ_MODEL))
+        self._groq_intent_model = QLineEdit(ai.get("groq_intent_model", GROQ_INTENT_MODEL))
+        self._gemini_model = QLineEdit(ai.get("gemini_model", GEMINI_MODEL))
+        self._ollama_model = QLineEdit(ai.get("ollama_model", OLLAMA_MODEL))
+
+        lay.addWidget(self._row("Groq chat model", self._groq_model))
+        lay.addWidget(self._row("Groq intent model", self._groq_intent_model))
+        lay.addWidget(self._row("Gemini model", self._gemini_model))
+        lay.addWidget(self._row("Ollama local model", self._ollama_model))
+
+        note = QLabel("All AI routing and model changes take effect immediately on next command.")
+        note.setStyleSheet(f"color:{PALETTE['text_dim']}; font-size:11px;")
         note.setWordWrap(True)
         lay.addWidget(note)
         lay.addStretch()
         return w
 
-    # ── Tab: Voice ──────────────────────────────────────────
-
+    # ── Tab 2: Voice & Audio ────────────────────────────────
     def _tab_voice(self) -> QWidget:
-        w = QWidget(); lay = QVBoxLayout(w)
-        lay.setContentsMargins(20, 20, 20, 20); lay.setSpacing(16)
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(14)
 
-        lay.addWidget(self._section("LANGUAGE"))
+        v = self._cfg.get("voice", {})
+
+        lay.addWidget(self._section("LANGUAGE & RESPONSES"))
         self._lang_combo = QComboBox()
-        self._lang_combo.addItems(["en — English", "hi — Hindi", "mr — Marathi"])
-        lang_map = {"en": 0, "hi": 1, "mr": 2}
-        self._lang_combo.setCurrentIndex(lang_map.get(self._cfg["voice"].get("language", "en"), 0))
+        self._lang_combo.addItem("English", "en")
+        self._lang_combo.addItem("Hindi (Romanized)", "hi")
+        self._lang_combo.addItem("Marathi (Romanized)", "mr")
+        lang_idx = max(0, self._lang_combo.findData(v.get("language", "en")))
+        self._lang_combo.setCurrentIndex(lang_idx)
         lay.addWidget(self._row("Response language", self._lang_combo))
 
+        self._speak_typed_cb = QCheckBox("Speak typed UI responses aloud (voice commands always speak)")
+        self._speak_typed_cb.setChecked(bool(v.get("speak_typed_responses", False)))
+        lay.addWidget(self._speak_typed_cb)
+
         lay.addWidget(self._divider())
-        lay.addWidget(self._section("WHISPER STT MODEL"))
+        lay.addWidget(self._section("MICROPHONE & HOTKEY"))
+
+        self._mic_combo = QComboBox()
+        self._mic_combo.addItem("System Default Microphone", None)
+        try:
+            from core.voice import list_input_devices
+            for dev_idx, dev_name in list_input_devices():
+                self._mic_combo.addItem(f"[{dev_idx}] {dev_name}", dev_idx)
+        except Exception:
+            pass
+        saved_mic = v.get("mic_device_index", None)
+        mic_pos = self._mic_combo.findData(saved_mic)
+        self._mic_combo.setCurrentIndex(mic_pos if mic_pos >= 0 else 0)
+        lay.addWidget(self._row("Input device", self._mic_combo))
+
+        self._ptt_combo = QComboBox()
+        self._ptt_combo.addItems(["Ctrl+Space", "Alt+Space", "F8", "F9"])
+        self._ptt_combo.setCurrentText(v.get("ptt_hotkey", "Ctrl+Space"))
+        lay.addWidget(self._row("Push-to-Talk hotkey", self._ptt_combo))
+
+        self._active_win_combo = QComboBox()
+        for secs, label in [(60, "1 minute"), (180, "3 minutes"), (300, "5 minutes"), (600, "10 minutes")]:
+            self._active_win_combo.addItem(label, secs)
+        win_idx = max(0, self._active_win_combo.findData(int(v.get("active_duration_secs", 300))))
+        self._active_win_combo.setCurrentIndex(win_idx)
+        lay.addWidget(self._row("Active auto-sleep", self._active_win_combo))
+
+        lay.addWidget(self._divider())
+        lay.addWidget(self._section("SPEECH RECOGNITION & TTS"))
+
         self._whisper_combo = QComboBox()
         self._whisper_combo.addItems(["tiny.en", "base.en", "small.en", "medium.en"])
-        self._whisper_combo.setCurrentText(self._cfg["voice"].get("whisper_model", "small.en"))
-        lay.addWidget(self._row("Model size", self._whisper_combo))
+        self._whisper_combo.setCurrentText(v.get("whisper_model", "small.en"))
+        lay.addWidget(self._row("Local Whisper model", self._whisper_combo))
 
-        lay.addWidget(self._divider())
-        lay.addWidget(self._section("MICROPHONE SENSITIVITY"))
-        slider_row = QHBoxLayout()
-        self._threshold_slider = self._new_slider(200, 2000, self._cfg["voice"].get("energy_threshold", 600))
+        # Sensitivity slider
+        sens_row = QHBoxLayout()
+        self._threshold_slider = QSlider(Qt.Orientation.Horizontal)
+        self._threshold_slider.setRange(200, 2000)
+        self._threshold_slider.setValue(int(v.get("energy_threshold", 600)))
         self._threshold_label = QLabel(str(self._threshold_slider.value()))
-        self._threshold_label.setFixedWidth(45)
-        self._threshold_label.setStyleSheet("color:#00c8ff;")
-        self._threshold_slider.valueChanged.connect(
-            lambda v: self._threshold_label.setText(str(v))
-        )
-        slider_row.addWidget(self._threshold_slider)
-        slider_row.addWidget(self._threshold_label)
-        lay.addLayout(slider_row)
+        self._threshold_label.setObjectName("monoValue")
+        self._threshold_label.setFixedWidth(48)
+        self._threshold_slider.valueChanged.connect(lambda val: self._threshold_label.setText(str(val)))
+        sens_row.addWidget(self._threshold_slider)
+        sens_row.addWidget(self._threshold_label)
+        sens_wrap = QWidget()
+        sens_wrap.setLayout(sens_row)
+        lay.addWidget(self._row("Mic sensitivity", sens_wrap))
 
-        note = QLabel("Lower = more sensitive. Higher = ignores background noise. Default: 400")
-        note.setStyleSheet("color:#2a4a5e; font-size:9px;")
-        lay.addWidget(note)
+        # TTS Speed slider (80..150 -> 0.80..1.50)
+        spd_row = QHBoxLayout()
+        self._tts_speed_slider = QSlider(Qt.Orientation.Horizontal)
+        self._tts_speed_slider.setRange(80, 150)
+        self._tts_speed_slider.setValue(int(round(float(v.get("tts_speed", 1.15)) * 100)))
+        self._tts_speed_label = QLabel(f"{self._tts_speed_slider.value() / 100:.2f}x")
+        self._tts_speed_label.setObjectName("monoValue")
+        self._tts_speed_label.setFixedWidth(48)
+        self._tts_speed_slider.valueChanged.connect(lambda val: self._tts_speed_label.setText(f"{val / 100:.2f}x"))
+        spd_row.addWidget(self._tts_speed_slider)
+        spd_row.addWidget(self._tts_speed_label)
+        spd_wrap = QWidget()
+        spd_wrap.setLayout(spd_row)
+        lay.addWidget(self._row("Voice speed", spd_wrap))
 
-        note2 = QLabel("Whisper model change requires restart.")
-        note2.setStyleSheet("color:#2a4a5e; font-size:9px;")
-        lay.addWidget(note2)
         lay.addStretch()
         return w
 
-    # ── Tab: Briefing ───────────────────────────────────────
-
+    # ── Tab 3: Briefing & Location ──────────────────────────
     def _tab_briefing(self) -> QWidget:
-        w = QWidget(); lay = QVBoxLayout(w)
-        lay.setContentsMargins(20, 20, 20, 20); lay.setSpacing(16)
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(14)
 
-        lay.addWidget(self._section("DAILY BRIEFING TIME"))
         b = self._cfg.get("briefing", {})
+        g = self._cfg.get("general", {})
+
+        lay.addWidget(self._section("DAILY BRIEFING SCHEDULE"))
         t_str = b.get("time", "08:00")
-        h, m  = map(int, t_str.split(":"))
+        try:
+            h, m = map(int, t_str.split(":"))
+        except Exception:
+            h, m = 8, 0
         self._briefing_time = QTimeEdit()
         self._briefing_time.setTime(QTime(h, m))
         self._briefing_time.setDisplayFormat("HH:mm")
-        self._briefing_time.setFixedWidth(80)
+        self._briefing_time.setFixedWidth(90)
         lay.addWidget(self._row("Trigger time (24h)", self._briefing_time))
 
+        self._city_input = QLineEdit(g.get("city", ""))
+        self._city_input.setPlaceholderText("Auto-detect via IP if blank (e.g. Mumbai)")
+        lay.addWidget(self._row("Weather city override", self._city_input))
+
         lay.addWidget(self._divider())
-        lay.addWidget(self._section("BRIEFING SECTIONS"))
-
-        self._brief_weather  = QCheckBox("Weather forecast")
+        lay.addWidget(self._section("INCLUDED SECTIONS"))
+        self._brief_weather = QCheckBox("Weather forecast")
         self._brief_calendar = QCheckBox("Calendar events")
-        self._brief_todo     = QCheckBox("To-do list")
-        self._brief_news     = QCheckBox("Top news headlines")
+        self._brief_todo = QCheckBox("To-do list")
+        self._brief_news = QCheckBox("Top news headlines")
 
-        self._brief_weather.setChecked(b.get("weather", True))
-        self._brief_calendar.setChecked(b.get("calendar", True))
-        self._brief_todo.setChecked(b.get("todo", True))
-        self._brief_news.setChecked(b.get("news", False))
+        self._brief_weather.setChecked(bool(b.get("weather", True)))
+        self._brief_calendar.setChecked(bool(b.get("calendar", True)))
+        self._brief_todo.setChecked(bool(b.get("todo", True)))
+        self._brief_news.setChecked(bool(b.get("news", False)))
 
-        for cb in [self._brief_weather, self._brief_calendar,
-                   self._brief_todo, self._brief_news]:
+        for cb in (self._brief_weather, self._brief_calendar, self._brief_todo, self._brief_news):
             lay.addWidget(cb)
 
-        note = QLabel('Trigger anytime: say "Nova, morning briefing"')
-        note.setStyleSheet("color:#2a4a5e; font-size:9px; letter-spacing:1px;")
-        lay.addWidget(note)
         lay.addStretch()
         return w
 
-    # ── Tab: API Keys ───────────────────────────────────────
-
+    # ── Tab 4: API Keys ─────────────────────────────────────
     def _tab_apikeys(self) -> QWidget:
-        w = QWidget(); lay = QVBoxLayout(w)
-        lay.setContentsMargins(20, 20, 20, 20); lay.setSpacing(12)
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(12)
 
         from config.settings import (
-            GEMINI_API_KEY, GROQ_API_KEY, WEATHER_API_KEY,
-            NEWS_API_KEY, SPOTIFY_CLIENT_ID
+            GEMINI_API_KEY, GROQ_API_KEY, NEWS_API_KEY,
+            SPOTIFY_CLIENT_ID, WEATHER_API_KEY,
         )
 
         keys = [
-            ("Gemini API",     GEMINI_API_KEY,   "aistudio.google.com/app/apikey"),
-            ("Groq API",       GROQ_API_KEY,     "console.groq.com"),
-            ("OpenWeatherMap", WEATHER_API_KEY,  "openweathermap.org/api"),
-            ("GNews",          NEWS_API_KEY,     "gnews.io"),
-            ("Spotify Client", SPOTIFY_CLIENT_ID,"developer.spotify.com/dashboard"),
+            ("Gemini API", GEMINI_API_KEY),
+            ("Groq API", GROQ_API_KEY),
+            ("OpenWeatherMap", WEATHER_API_KEY),
+            ("GNews", NEWS_API_KEY),
+            ("Spotify Client", SPOTIFY_CLIENT_ID),
         ]
 
-        lay.addWidget(self._section("KEY STATUS"))
-
-        for name, value, url in keys:
+        lay.addWidget(self._section("CONFIGURED KEYS"))
+        for name, value in keys:
             row = QHBoxLayout()
-            status = "●" if value else "○"
-            color  = "#00ff88" if value else "#ff3355"
-            dot = QLabel(status)
+            ok = bool(value)
+            dot = QLabel("●" if ok else "○")
             dot.setFixedWidth(18)
-            dot.setStyleSheet(f"color:{color}; font-size:14px;")
+            dot.setStyleSheet(f"color:{PALETTE['success'] if ok else PALETTE['danger']}; font-size:13px;")
             lbl = QLabel(name)
             lbl.setFixedWidth(160)
             masked = ("*" * 8 + value[-4:]) if len(value) > 4 else ("Not set" if not value else value)
             val = QLabel(masked)
-            val.setStyleSheet("color:#2a4a5e; font-size:10px;")
+            val.setStyleSheet(f"color:{PALETTE['text_muted']}; font-family:'Cascadia Mono','Consolas',monospace; font-size:11px;")
             row.addWidget(dot)
             row.addWidget(lbl)
             row.addWidget(val, 1)
             lay.addLayout(row)
 
         lay.addWidget(self._divider())
-
-        env_btn = QPushButton("📄  Open .env in Editor")
-        env_btn.setObjectName("action")
+        env_btn = QPushButton("Open .env in Editor")
+        env_btn.setObjectName("secondaryBtn")
         env_btn.clicked.connect(self._open_env)
         lay.addWidget(env_btn)
 
-        note = QLabel("API key changes take effect after restarting NOVA.")
-        note.setStyleSheet("color:#2a4a5e; font-size:9px;")
+        note = QLabel("Edit .env and restart N.O.V.A to apply new API keys.")
+        note.setStyleSheet(f"color:{PALETTE['text_dim']}; font-size:11px;")
         lay.addWidget(note)
         lay.addStretch()
         return w
 
-    # ── Tab: General ─────────────────────────────────────────
-
+    # ── Tab 5: General ──────────────────────────────────────
     def _tab_general(self) -> QWidget:
-        w = QWidget(); lay = QVBoxLayout(w)
-        lay.setContentsMargins(20, 20, 20, 20); lay.setSpacing(16)
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(14)
 
-        # ── Window behaviour ──
-        lay.addWidget(self._section("WINDOW BEHAVIOUR"))
-        self._minimize_tray = QCheckBox("Minimise to tray when window is closed")
-        self._minimize_tray.setChecked(
-            self._cfg.get("general", {}).get("minimize_to_tray", True)
-        )
+        lay.addWidget(self._section("WINDOW & STARTUP"))
+        self._minimize_tray = QCheckBox("Minimize to system tray when window is closed")
+        self._minimize_tray.setChecked(bool(self._cfg.get("general", {}).get("minimize_to_tray", True)))
         lay.addWidget(self._minimize_tray)
 
         from config.autostart import is_enabled as _autostart_on
-        self._autostart_cb = QCheckBox("Launch NOVA automatically when Windows starts")
+        self._autostart_cb = QCheckBox("Launch N.O.V.A automatically when Windows starts")
         try:
             self._autostart_cb.setChecked(_autostart_on())
         except Exception:
@@ -386,89 +345,76 @@ class SettingsPanel(QDialog):
         lay.addWidget(self._autostart_cb)
 
         lay.addWidget(self._divider())
-
-        # ── Version info ──
-        lay.addWidget(self._section("NOVA VERSION"))
-        version_info = [
-            ("Version",  "v2.5 — Sprint 4"),
-            ("Python",   __import__("sys").version.split()[0]),
-            ("Platform", "Windows"),
-            ("Log dir",  str(BASE_DIR / "logs")),
-        ]
-        for label, value in version_info:
+        lay.addWidget(self._section("SYSTEM INFO"))
+        for label, value in [
+            ("Version", f"N.O.V.A v{APP_VERSION}"),
+            ("Python", sys.version.split()[0]),
+            ("Log directory", str(BASE_DIR / "logs")),
+        ]:
             row = QHBoxLayout()
-            lbl = QLabel(label); lbl.setFixedWidth(100)
-            lbl.setStyleSheet("color:#2a4a5e; font-size:10px;")
+            lbl = QLabel(label)
+            lbl.setFixedWidth(120)
+            lbl.setStyleSheet(f"color:{PALETTE['text_muted']}; font-size:11px;")
             val = QLabel(value)
-            val.setStyleSheet("color:#a0cfe0; font-size:10px;")
-            row.addWidget(lbl); row.addWidget(val, 1)
+            val.setObjectName("monoValue")
+            row.addWidget(lbl)
+            row.addWidget(val, 1)
             lay.addLayout(row)
 
-        lay.addWidget(self._divider())
-        open_log_btn = QPushButton("📋  Open Latest Log File")
-        open_log_btn.setObjectName("action")
+        open_log_btn = QPushButton("Open Latest Log File")
+        open_log_btn.setObjectName("secondaryBtn")
         open_log_btn.clicked.connect(self._open_latest_log)
         lay.addWidget(open_log_btn)
 
-        # ── Conversation history ──
         lay.addWidget(self._divider())
-        lay.addWidget(self._section("CONVERSATION HISTORY"))
+        lay.addWidget(self._section("CONVERSATION DATA"))
         try:
             from core.conversation_log import get_stats
             stats = get_stats()
-            hist_text = f"{stats['total']} messages stored"
+            hist_text = f"{stats['total']} messages stored in SQLite (WAL)"
         except Exception:
-            hist_text = "No data yet."
-        history_stats = QLabel(hist_text)
-        history_stats.setStyleSheet("color:#2a4a5e; font-size:10px;")
-        lay.addWidget(history_stats)
+            hist_text = "No conversation data yet."
+        self._hist_lbl = QLabel(hist_text)
+        self._hist_lbl.setStyleSheet(f"color:{PALETTE['text_muted']}; font-size:11px;")
+        lay.addWidget(self._hist_lbl)
 
-        clear_history_btn = QPushButton("🗑  Clear All Conversation History")
-        clear_history_btn.setObjectName("action")
-        clear_history_btn.clicked.connect(self._clear_history)
-        lay.addWidget(clear_history_btn)
-
-        # ── Performance ──
-        lay.addWidget(self._divider())
-        lay.addWidget(self._section("PERFORMANCE"))
-        try:
-            from core.perf import get_session_stats
-            perf_stats = get_session_stats()
-            if perf_stats and "total" in perf_stats:
-                t = perf_stats["total"]
-                perf_text = (
-                    f"Avg response: {t['avg']:.0f}ms  "
-                    f"(min {t['min']:.0f}ms / max {t['max']:.0f}ms, n={t['count']})"
-                )
-            else:
-                perf_text = "No data yet this session."
-        except Exception:
-            perf_text = "No data yet this session."
-        perf_lbl = QLabel(perf_text)
-        perf_lbl.setStyleSheet("color:#2a4a5e; font-size:10px;")
-        lay.addWidget(perf_lbl)
+        clear_btn = QPushButton("Clear All Conversation History")
+        clear_btn.setObjectName("dangerBtn")
+        clear_btn.clicked.connect(self._clear_history)
+        lay.addWidget(clear_btn)
 
         lay.addStretch()
         return w
 
-    # ── Save & Apply ──────────────────────────────────────────
-
+    # ── Save & Apply ────────────────────────────────────────
     def _save_and_apply(self) -> None:
         from config import user_config as uc
 
-        lang_text = self._lang_combo.currentText().split(" — ")[0]
-        t         = self._briefing_time.time()
-        time_str  = f"{t.hour():02d}:{t.minute():02d}"
+        old_mic = self._cfg.get("voice", {}).get("mic_device_index")
+        new_mic = self._mic_combo.currentData()
+
+        t = self._briefing_time.time()
+        time_str = f"{t.hour():02d}:{t.minute():02d}"
 
         new_cfg = {
             "ai": {
-                "default_engine": self._engine_combo.currentText(),
-                "ollama_model":   self._ollama_model.text().strip(),
+                "routing_mode":      self._routing_combo.currentData(),
+                "default_engine":    self._engine_combo.currentText(),
+                "groq_model":        self._groq_model.text().strip() or GROQ_MODEL,
+                "groq_intent_model": self._groq_intent_model.text().strip() or GROQ_INTENT_MODEL,
+                "groq_vision_model": self._cfg.get("ai", {}).get("groq_vision_model", ""),
+                "gemini_model":      self._gemini_model.text().strip() or GEMINI_MODEL,
+                "ollama_model":      self._ollama_model.text().strip() or OLLAMA_MODEL,
             },
             "voice": {
-                "language":         lang_text,
-                "whisper_model":    self._whisper_combo.currentText(),
-                "energy_threshold": self._threshold_slider.value(),
+                "language":              self._lang_combo.currentData(),
+                "whisper_model":         self._whisper_combo.currentText(),
+                "energy_threshold":      self._threshold_slider.value(),
+                "mic_device_index":      new_mic,
+                "tts_speed":             round(self._tts_speed_slider.value() / 100.0, 2),
+                "speak_typed_responses": self._speak_typed_cb.isChecked(),
+                "ptt_hotkey":            self._ptt_combo.currentText(),
+                "active_duration_secs":  self._active_win_combo.currentData(),
             },
             "briefing": {
                 "time":     time_str,
@@ -479,76 +425,69 @@ class SettingsPanel(QDialog):
             },
             "general": {
                 "minimize_to_tray": self._minimize_tray.isChecked(),
+                "city":             self._city_input.text().strip(),
             },
         }
 
         uc.save(new_cfg)
-
-        uc.apply_engine(new_cfg["ai"]["default_engine"])
+        uc.apply_routing_mode(new_cfg["ai"]["routing_mode"])
+        uc.apply_engine(
+            new_cfg["ai"]["default_engine"],
+            manual=(new_cfg["ai"]["routing_mode"] == "manual"),
+        )
         uc.apply_language(new_cfg["voice"]["language"])
         uc.apply_energy_threshold(new_cfg["voice"]["energy_threshold"])
         uc.apply_briefing_time(time_str)
-        uc.apply_briefing_sections({
-            "weather":  new_cfg["briefing"]["weather"],
-            "calendar": new_cfg["briefing"]["calendar"],
-            "todo":     new_cfg["briefing"]["todo"],
-            "news":     new_cfg["briefing"]["news"],
-        })
+        uc.apply_briefing_config(new_cfg)
+
+        if old_mic != new_mic:
+            try:
+                from core.voice import restart_audio_stream
+                restart_audio_stream()
+            except Exception:
+                pass
 
         try:
             from config.autostart import enable as _en, disable as _dis
-            if self._autostart_cb.isChecked():
-                _en()
-            else:
-                _dis()
+            _en() if self._autostart_cb.isChecked() else _dis()
         except Exception:
             pass
 
-        from core.voice import speak
-        speak("Settings saved.")
+        self.settings_applied.emit(new_cfg)
         self.accept()
 
-    # ── Shared helpers (used by every tab builder above) ──────
-
+    # ── Helpers ─────────────────────────────────────────────
     def _section(self, text: str) -> QLabel:
         lbl = QLabel(text)
-        lbl.setStyleSheet(
-            "color:#4a6478; font-size:9px; font-weight:700; "
-            "letter-spacing:2px; padding:2px 0px;"
-        )
+        lbl.setObjectName("sectionHeader")
         return lbl
 
     def _divider(self) -> QFrame:
         f = QFrame()
         f.setFrameShape(QFrame.Shape.HLine)
-        f.setStyleSheet("background:#1a3a50; max-height:1px; border:none;")
+        f.setStyleSheet(f"background:{PALETTE['border_soft']}; max-height:1px; border:none;")
         return f
 
-    def _row(self, label: str, widget) -> QWidget:
-        w = QWidget(); lay = QHBoxLayout(w)
+    def _row(self, label: str, widget: QWidget) -> QWidget:
+        w = QWidget()
+        lay = QHBoxLayout(w)
         lay.setContentsMargins(0, 0, 0, 0)
-        lbl = QLabel(label); lbl.setFixedWidth(200)
-        lay.addWidget(lbl); lay.addWidget(widget, 1)
+        lbl = QLabel(label)
+        lbl.setFixedWidth(190)
+        lbl.setStyleSheet(f"color:{PALETTE['text_muted']}; font-size:12px;")
+        lay.addWidget(lbl)
+        lay.addWidget(widget, 1)
         return w
-
-    def _new_slider(self, minimum: int, maximum: int, value: int):
-        from PyQt6.QtWidgets import QSlider
-        s = QSlider(Qt.Orientation.Horizontal)
-        s.setRange(minimum, maximum)
-        s.setValue(value)
-        return s
-
-    # ── Actions ─────────────────────────────────────────────
 
     def _open_env(self) -> None:
         env_path = BASE_DIR / ".env"
         if not env_path.exists():
-            env_path.write_text("# NOVA environment variables\n")
+            env_path.write_text("# NOVA environment variables\n", encoding="utf-8")
         os.startfile(str(env_path))
 
     def _open_latest_log(self) -> None:
         log_dir = BASE_DIR / "logs"
-        logs    = sorted(log_dir.glob("session_*.log"))
+        logs = sorted(log_dir.glob("session_*.log"))
         if logs:
             os.startfile(str(logs[-1]))
 
@@ -558,6 +497,4 @@ class SettingsPanel(QDialog):
             count = clear_all()
         except Exception:
             count = 0
-        from core.voice import speak
-        speak(f"Cleared {count} stored messages.")
-        self.accept()
+        self._hist_lbl.setText(f"Cleared {count} stored messages.")

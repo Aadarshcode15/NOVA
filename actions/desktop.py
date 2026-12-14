@@ -6,6 +6,7 @@ import requests
 import subprocess
 from pathlib import Path
 from datetime import datetime
+from core.storage import get_windows_folder
 from core.voice import speak
 from core.logger import log
 
@@ -15,7 +16,7 @@ TRIGGERS = (
     "set wallpaper", "change wallpaper"
 )
 
-DESKTOP = Path.home() / "Desktop"
+DESKTOP = get_windows_folder("desktop")
 
 FILE_CATEGORIES = {
     "Images":    [".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".svg", ".ico"],

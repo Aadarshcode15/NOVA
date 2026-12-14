@@ -1,14 +1,14 @@
 # actions/file_analyzer.py
 import base64
-import io
 import threading
 from pathlib import Path
 from core.logger import log
 from core.voice import speak
-from core.engine import raw_query, query_vision_groq
+from core.engine import prepare_image_for_vision, query_vision_groq, raw_query
 
 
 # ── Session state ──────────────────────────────────────────────
+_active_lock = threading.RLock()
 _active: dict = {
     "path":    None,
     "type":    None,
@@ -17,8 +17,20 @@ _active: dict = {
     "lang":    "",
 }
 
-def get_active() -> dict:  return _active
-def has_active_file() -> bool: return _active["path"] is not None
+
+def get_active() -> dict:
+    with _active_lock:
+        return dict(_active)
+
+
+def has_active_file() -> bool:
+    with _active_lock:
+        return _active["path"] is not None
+
+
+def clear_active() -> None:
+    with _active_lock:
+        _active.update({"path": None, "type": None, "name": "", "content": "", "lang": ""})
 
 
 # ── File type detection ────────────────────────────────────────
@@ -282,14 +294,13 @@ def _ocr_image(path: Path) -> str:
 def load_and_announce(filepath: str) -> None:
     """
     Called in background thread when user uploads a file.
-    Detects type, extracts content (with OCR fallback), and speaks result.
+    Detects type, extracts content (with OCR fallback), and speaks/logs result.
     """
-    global _active
-    path     = Path(filepath)
+    path = Path(filepath)
     filetype = _detect_type(path)
 
-    _active = {"path": path, "type": filetype, "name": path.name,
-               "content": "", "lang": ""}
+    with _active_lock:
+        _active.update({"path": path, "type": filetype, "name": path.name, "content": "", "lang": ""})
 
     log.info(f"[FileAnalyzer] Loaded: {path.name} ({filetype})")
 
@@ -297,8 +308,7 @@ def load_and_announce(filepath: str) -> None:
     if filetype == "image":
         speak(f"Let me take a look at {path.name}.")
         try:
-            with open(path, "rb") as f:
-                img_b64 = base64.b64encode(f.read()).decode()
+            img_b64, _ = prepare_image_for_vision(path.read_bytes())
 
             description = query_vision_groq(
                 img_b64,
@@ -306,13 +316,14 @@ def load_and_announce(filepath: str) -> None:
                 "Be specific. If there is text visible, mention what it says. "
                 "No markdown, no bullet points."
             )
-            _active["content"] = description
+            with _active_lock:
+                _active["content"] = description
             speak(description)
 
-            # Check if image has extractable text
             ocr_text = _ocr_image(path)
             if ocr_text and len(ocr_text) > 20:
-                _active["content"] = ocr_text
+                with _active_lock:
+                    _active["content"] = ocr_text
                 speak(
                     f"I also extracted {len(ocr_text.split())} words of text from "
                     f"this image. Say 'read the text' to hear it, or "
@@ -482,8 +493,7 @@ def handle_file_command(command: str) -> bool:
     if any(t in c for t in _DETAIL):
         if typ == "image" and content:
             try:
-                with open(_active["path"], "rb") as f:
-                    img_b64 = base64.b64encode(f.read()).decode()
+                img_b64, _ = prepare_image_for_vision(Path(_active["path"]).read_bytes())
                 detail = query_vision_groq(
                     img_b64,
                     "Give a detailed description of this image. Include any visible text, "

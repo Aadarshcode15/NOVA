@@ -1,7 +1,7 @@
 # actions/calendar.py
 import re
 from datetime import datetime, timedelta
-from pathlib import Path
+from zoneinfo import ZoneInfo
 from actions.base_action import BaseAction, ActionResult, _AuthRequired
 from config.settings import BASE_DIR
 from core.logger import log
@@ -19,11 +19,11 @@ TIMEZONE    = "Asia/Kolkata"
 
 # ── Auth ───────────────────────────────────────────────────
 
-def _get_service():
+def get_google_credentials():
+    """Shared Google OAuth credential loader/refresher for Calendar and Gmail."""
     from google.oauth2.credentials import Credentials
     from google_auth_oauthlib.flow import InstalledAppFlow
     from google.auth.transport.requests import Request
-    from googleapiclient.discovery import build
 
     if not CREDS_FILE.exists():
         raise _AuthRequired(
@@ -36,53 +36,61 @@ def _get_service():
     if TOKEN_FILE.exists():
         creds = Credentials.from_authorized_user_file(str(TOKEN_FILE), SCOPES)
 
-    # Try to refresh if expired
     if creds and creds.expired and creds.refresh_token:
         try:
             creds.refresh(Request())
+            TOKEN_FILE.write_text(creds.to_json(), encoding="utf-8")
         except Exception as e:
-            # invalid_grant = token revoked or credentials replaced
-            # Auto-delete stale token and fall through to full re-auth
             if "invalid_grant" in str(e) or "invalid_client" in str(e):
-                log.warning("[Calendar] Token expired/revoked — clearing and re-authenticating.")
+                log.warning("[GoogleAuth] Token expired/revoked — clearing and re-authenticating.")
                 TOKEN_FILE.unlink(missing_ok=True)
                 creds = None
             else:
                 raise
 
-    # Full re-auth if no valid creds (first run or after token cleared above)
     if not creds or not creds.valid:
-        flow  = InstalledAppFlow.from_client_secrets_file(str(CREDS_FILE), SCOPES)
+        try:
+            from core.voice import speak
+            speak("Opening Google sign-in in your browser. Please authorize access.")
+        except Exception:
+            pass
+        flow = InstalledAppFlow.from_client_secrets_file(str(CREDS_FILE), SCOPES)
         creds = flow.run_local_server(port=0)
-        TOKEN_FILE.write_text(creds.to_json())
-        log.info("[Calendar] New token saved.")
+        TOKEN_FILE.write_text(creds.to_json(), encoding="utf-8")
+        log.info("[GoogleAuth] New token saved.")
 
-    return build("calendar", "v3", credentials=creds)
+    return creds
+
+
+def _get_service():
+    from googleapiclient.discovery import build
+    return build("calendar", "v3", credentials=get_google_credentials())
 
 
 # ── Time helpers ───────────────────────────────────────────
 
 def _time_range(when: str) -> tuple:
     """
-    Returns (start_iso, end_iso, label) for a time window.
+    Returns (start_iso, end_iso, label) in Asia/Kolkata timezone.
     when: "today" | "tomorrow" | "week"
     """
-    now = datetime.now()
+    tz = ZoneInfo(TIMEZONE)
+    now = datetime.now(tz)
 
     if when == "tomorrow":
         start = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
-        end   = start + timedelta(days=1)
+        end = start + timedelta(days=1)
         label = "tomorrow"
     elif when == "week":
         start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        end   = start + timedelta(days=7)
+        end = start + timedelta(days=7)
         label = "the next 7 days"
-    else:  # today
+    else:
         start = now
-        end   = now.replace(hour=23, minute=59, second=59)
+        end = now.replace(hour=23, minute=59, second=59, microsecond=0)
         label = "today"
 
-    return start.isoformat() + "Z", end.isoformat() + "Z", label
+    return start.isoformat(), end.isoformat(), label
 
 
 def _fmt_event_time(event: dict) -> str:

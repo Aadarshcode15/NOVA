@@ -1,18 +1,18 @@
 # actions/screen_vision.py
-import os
-import base64
-import tempfile
+"""In-memory screenshot capture + compressed vision analysis."""
+import io
 import pyautogui
-from core.voice import speak
-from core.engine import query_vision_groq
+from core.engine import prepare_image_for_vision, query_vision_groq
 from core.logger import log
+from core.voice import speak
 
 TRIGGERS = (
     "what's on my screen", "describe my screen", "what do you see",
     "look at my screen", "read my screen", "analyse my screen",
     "analyze my screen", "what is on screen", "screen description",
-    "what's on screen"
+    "what's on screen",
 )
+
 
 def handle_vision(command: str) -> bool:
     c = command.lower()
@@ -22,12 +22,9 @@ def handle_vision(command: str) -> bool:
     speak("Let me take a look.")
     try:
         screenshot = pyautogui.screenshot()
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as f:
-            tmp_path = f.name
-        screenshot.save(tmp_path)
-        with open(tmp_path, "rb") as f:
-            img_b64 = base64.b64encode(f.read()).decode("utf-8")
-        os.remove(tmp_path)
+        buf = io.BytesIO()
+        screenshot.save(buf, format="PNG")
+        img_b64, _ = prepare_image_for_vision(buf.getvalue())
 
         prompt = (
             "You are NOVA, a voice assistant. "

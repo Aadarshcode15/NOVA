@@ -1,19 +1,47 @@
-import json
-from pathlib import Path
-from config.settings import BASE_DIR
+# config/user_config.py
+import copy
+import threading
+from typing import Any, Callable
+from config.settings import (
+    BASE_DIR,
+    GROQ_MODEL,
+    GROQ_INTENT_MODEL,
+    GROQ_VISION_MODEL,
+    GEMINI_MODEL,
+    OLLAMA_MODEL,
+    ACTIVE_DURATION_SECS,
+    MIC_DEVICE_INDEX,
+    DEFAULT_PTT_HOTKEY,
+    TTS_SPEED,
+)
+from core.storage import atomic_write_json, read_json
 
 CONFIG_FILE = BASE_DIR / "config" / "user_config.json"
 
+_cfg_lock = threading.RLock()
+_cfg_cache: dict | None = None
+_listeners: list[Callable[[dict], None]] = []
+
 # ── Defaults ───────────────────────────────────────────────
-DEFAULTS: dict = {
+DEFAULTS: dict[str, Any] = {
     "ai": {
-        "default_engine": "groq",
-        "ollama_model":   "gemma4:4eb",
+        "routing_mode":      "smart",   # "smart" | "manual"
+        "default_engine":    "groq",
+        "groq_model":        GROQ_MODEL,
+        "groq_intent_model": GROQ_INTENT_MODEL,
+        "groq_vision_model": GROQ_VISION_MODEL,
+        "gemini_model":      GEMINI_MODEL,
+        "ollama_model":      OLLAMA_MODEL,
     },
     "voice": {
-        "language":         "en",
-        "whisper_model":    "small.en",
-        "energy_threshold": 600,
+        "language":              "en",
+        "whisper_model":         "small.en",
+        "energy_threshold":      600,
+        "mic_device_index":      MIC_DEVICE_INDEX,
+        "tts_speed":             TTS_SPEED,
+        "speak_typed_responses": False,
+        "ptt_hotkey":            DEFAULT_PTT_HOTKEY,
+        "active_duration_secs":  ACTIVE_DURATION_SECS,
     },
     "briefing": {
         "time":     "08:00",
@@ -24,54 +52,90 @@ DEFAULTS: dict = {
     },
     "general": {
         "minimize_to_tray": True,
+        "city":             "",
     },
 }
 
 
+def _merge(base: dict, override: dict) -> dict:
+    result = copy.deepcopy(base)
+    for k, v in override.items():
+        if k in result and isinstance(result[k], dict) and isinstance(v, dict):
+            result[k] = _merge(result[k], v)
+        else:
+            result[k] = v
+    return result
+
+
 # ── Load / Save ────────────────────────────────────────────
 
-def load() -> dict:
-    """Load config, filling missing keys with defaults."""
-    if not CONFIG_FILE.exists():
-        return _deep_copy(DEFAULTS)
-    try:
-        data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-        return _merge(DEFAULTS, data)
-    except Exception:
-        return _deep_copy(DEFAULTS)
+def load(force_reload: bool = False) -> dict:
+    """Load config, filling missing keys with defaults and caching in memory."""
+    global _cfg_cache
+    with _cfg_lock:
+        if _cfg_cache is not None and not force_reload:
+            return copy.deepcopy(_cfg_cache)
+        raw = read_json(CONFIG_FILE, None)
+        if isinstance(raw, dict):
+            ai_raw = raw.get("ai", {})
+            if isinstance(ai_raw, dict):
+                if ai_raw.get("ollama_model") == "gemma4:4eb":
+                    ai_raw["ollama_model"] = OLLAMA_MODEL
+                if ai_raw.get("groq_intent_model") == "llama-3.1-8b-instant":
+                    ai_raw["groq_intent_model"] = GROQ_INTENT_MODEL
+                if ai_raw.get("groq_vision_model") == "qwen/qwen3.6-27b":
+                    ai_raw["groq_vision_model"] = GROQ_VISION_MODEL
+            merged = _merge(DEFAULTS, raw)
+        else:
+            merged = copy.deepcopy(DEFAULTS)
+        _cfg_cache = merged
+        return copy.deepcopy(merged)
 
 
 def save(config: dict) -> None:
-    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-    CONFIG_FILE.write_text(
-        json.dumps(config, indent=2, ensure_ascii=False),
-        encoding="utf-8"
-    )
+    """Persist config atomically, refresh cache, and notify listeners."""
+    global _cfg_cache
+    merged = _merge(DEFAULTS, config or {})
+    with _cfg_lock:
+        atomic_write_json(CONFIG_FILE, merged, indent=2)
+        _cfg_cache = merged
+        listeners = list(_listeners)
+    for fn in listeners:
+        try:
+            fn(copy.deepcopy(merged))
+        except Exception:
+            pass
 
 
-def get(key_path: str, default=None):
-    """
-    Read a nested value with dot notation.
-    e.g. get("voice.language") → "en"
-    """
-    cfg  = load()
-    keys = key_path.split(".")
-    for k in keys:
+def on_change(fn: Callable[[dict], None]) -> None:
+    """Register callback invoked whenever config is saved."""
+    with _cfg_lock:
+        if fn not in _listeners:
+            _listeners.append(fn)
+
+
+def get(key_path: str, default: Any = None) -> Any:
+    """Read a nested value with dot notation, e.g. get('voice.language')."""
+    cfg = load()
+    for k in key_path.split("."):
         if not isinstance(cfg, dict) or k not in cfg:
             return default
         cfg = cfg[k]
     return cfg
 
 
-def set_value(key_path: str, value) -> None:
+def set_value(key_path: str, value: Any) -> None:
     """Write a nested value with dot notation and save."""
-    cfg  = load()
-    keys = key_path.split(".")
-    node = cfg
-    for k in keys[:-1]:
-        node = node.setdefault(k, {})
-    node[keys[-1]] = value
-    save(cfg)
+    with _cfg_lock:
+        cfg = load()
+        keys = key_path.split(".")
+        node = cfg
+        for k in keys[:-1]:
+            if not isinstance(node.get(k), dict):
+                node[k] = {}
+            node = node[k]
+        node[keys[-1]] = value
+        save(cfg)
 
 
 # ── Apply settings to running system ──────────────────────
@@ -79,18 +143,27 @@ def set_value(key_path: str, value) -> None:
 def apply_all() -> None:
     """Call once at startup to apply saved settings."""
     cfg = load()
-    _apply_engine(cfg)
-    _apply_language(cfg)
-    _apply_energy_threshold(cfg)
-    _apply_briefing_config(cfg)
+    ai = cfg.get("ai", {})
+    routing_mode = ai.get("routing_mode", "smart")
+    apply_engine(ai.get("default_engine", "groq"), manual=(routing_mode == "manual"))
+    apply_language(cfg.get("voice", {}).get("language", "en"))
+    apply_energy_threshold(cfg.get("voice", {}).get("energy_threshold", 600))
+    apply_briefing_config(cfg)
 
 
-def apply_engine(engine_str: str) -> None:
+def apply_engine(engine_str: str, manual: bool | None = None) -> None:
     from core.engine import set_engine, Engine
     mapping = {"gemini": Engine.GEMINI, "groq": Engine.GROQ, "ollama": Engine.OLLAMA}
-    e = mapping.get(engine_str.lower())
+    e = mapping.get((engine_str or "").lower())
     if e:
-        set_engine(e)
+        if manual is None:
+            manual = get("ai.routing_mode", "smart") == "manual"
+        set_engine(e, manual=manual)
+
+
+def apply_routing_mode(mode: str) -> None:
+    from core.engine import set_routing_mode
+    set_routing_mode(mode)
 
 
 def apply_language(lang: str) -> None:
@@ -99,11 +172,11 @@ def apply_language(lang: str) -> None:
 
 
 def apply_energy_threshold(value: int) -> None:
-    """Update mic sensitivity in the running audio loop."""
+    """Update mic sensitivity in the running voice pipeline."""
     try:
         import core.voice as voice_module
-        if hasattr(voice_module, "_recognizer"):
-            voice_module._recognizer.energy_threshold = value
+        if hasattr(voice_module, "set_energy_threshold"):
+            voice_module.set_energy_threshold(int(value))
     except Exception:
         pass
 
@@ -111,10 +184,8 @@ def apply_energy_threshold(value: int) -> None:
 def apply_briefing_time(new_time: str) -> None:
     """Reschedule the morning briefing without restarting."""
     try:
-        import schedule
-        from memory.proactive import morning_briefing
-        schedule.clear("briefing")
-        schedule.every().day.at(new_time).do(morning_briefing).tag("briefing")
+        from memory.proactive import reschedule_briefing
+        reschedule_briefing(new_time)
     except Exception:
         pass
 
@@ -128,35 +199,7 @@ def apply_briefing_sections(sections: dict) -> None:
         pass
 
 
-# ── Helpers ────────────────────────────────────────────────
-
-def _deep_copy(d: dict) -> dict:
-    return json.loads(json.dumps(d))
-
-
-def _merge(base: dict, override: dict) -> dict:
-    result = _deep_copy(base)
-    for k, v in override.items():
-        if k in result and isinstance(result[k], dict) and isinstance(v, dict):
-            result[k] = _merge(result[k], v)
-        else:
-            result[k] = v
-    return result
-
-
-def _apply_engine(cfg: dict) -> None:
-    apply_engine(cfg.get("ai", {}).get("default_engine", "groq"))
-
-
-def _apply_language(cfg: dict) -> None:
-    apply_language(cfg.get("voice", {}).get("language", "en"))
-
-
-def _apply_energy_threshold(cfg: dict) -> None:
-    apply_energy_threshold(cfg.get("voice", {}).get("energy_threshold", 600))
-
-
-def _apply_briefing_config(cfg: dict) -> None:
+def apply_briefing_config(cfg: dict) -> None:
     b = cfg.get("briefing", {})
     apply_briefing_sections({
         "weather":  b.get("weather",  True),

@@ -32,42 +32,40 @@ def _extract_video_id(text: str) -> str:
 
 def _get_transcript(video_id: str) -> str:
     """
-    Fetch YouTube transcript. Handles both old (<0.6) and new (>=0.6)
-    youtube-transcript-api versions.
-
-    v0.6+ changed get_transcript from class method → instance method.
-    Error 'has no attribute get_transcript' = new version installed.
+    Fetch YouTube transcript. Supports youtube-transcript-api v1.x (fetch/list)
+    and legacy v0.6.x (get_transcript/list_transcripts).
     """
     try:
         from youtube_transcript_api import YouTubeTranscriptApi
-
-        # Always use instance (works for both old and new API)
         ytt = YouTubeTranscriptApi()
 
-        # ── Try English first ──
         for lang_prefs in (["en", "en-US", "en-GB"], None):
             try:
                 if lang_prefs:
-                    raw = ytt.get_transcript(video_id, languages=lang_prefs)
+                    if hasattr(ytt, "fetch"):
+                        raw = ytt.fetch(video_id, languages=lang_prefs)
+                    else:
+                        raw = ytt.get_transcript(video_id, languages=lang_prefs)
                 else:
-                    # Any language — iterate TranscriptList and fetch first
-                    transcript_list = ytt.list_transcripts(video_id)
+                    if hasattr(ytt, "list"):
+                        transcript_list = ytt.list(video_id)
+                    else:
+                        transcript_list = ytt.list_transcripts(video_id)
                     first = next(iter(transcript_list))
-                    raw   = first.fetch()
+                    raw = first.fetch()
 
-                # Handle both dict entries and object-style entries (new API)
                 parts = []
                 for entry in raw:
                     if isinstance(entry, dict):
                         parts.append(entry.get("text", ""))
                     else:
                         parts.append(getattr(entry, "text", str(entry)))
-                return " ".join(parts)
+                return " ".join(parts).strip()
 
             except StopIteration:
-                return ""       # no transcripts at all
+                return ""
             except Exception:
-                continue        # try next lang preference
+                continue
 
         return ""
     except Exception as e:
@@ -277,10 +275,11 @@ def handle_youtube(command: str) -> bool:
     for filler in sorted([
         "play on youtube", "search on youtube", "youtube search",
         "play video of", "play video", "watch video",
+        "search for", "search", "find",
         "on youtube", "youtube", "watch", "play"
     ], key=len, reverse=True):
-        search_query = search_query.replace(filler, "")
-    search_query = search_query.strip()
+        search_query = search_query.replace(filler, " ")
+    search_query = re.sub(r"\s+", " ", search_query).strip(" .!?,")
 
     if search_query:
         speak(f"Playing {search_query} on YouTube.")

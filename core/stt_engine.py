@@ -1,42 +1,57 @@
 # core/stt_engine.py
+"""
+Hybrid Speech-to-Text engine:
+  - Primary (active): Groq whisper-large-v3-turbo via pooled client + in-memory WAV
+  - Fallback / Wake-word: Local faster-whisper (int8 CPU, VAD filtered)
+"""
+from collections import Counter
+import io
+import re
 import threading
+import wave
 import numpy as np
 import speech_recognition as sr
+
+from config import user_config
+from config.settings import GROQ_API_KEY
 from core.logger import log
 
-# ── Model config ────────────────────────────────────────────
-_MODEL_SIZE   = "small.en"    # local offline fallback + wake word detection
 _COMPUTE_TYPE = "int8"
-_DEVICE       = "cpu"
+_DEVICE = "cpu"
 
-_model      = None
+_model = None
+_loaded_model_size: str = ""
 _model_lock = threading.Lock()
 
 
-# ── Model loading ───────────────────────────────────────────
+def _target_model_size() -> str:
+    val = user_config.get("voice.whisper_model", "small.en")
+    return val.strip() if isinstance(val, str) and val.strip() else "small.en"
+
 
 def load_model() -> bool:
-    global _model
+    global _model, _loaded_model_size
+    target = _target_model_size()
     with _model_lock:
-        if _model is not None:
+        if _model is not None and _loaded_model_size == target:
             return True
         try:
             from faster_whisper import WhisperModel
-            log.info(f"[STT] Loading faster-whisper '{_MODEL_SIZE}' ({_COMPUTE_TYPE})...")
+            log.info(f"[STT] Loading faster-whisper '{target}' ({_COMPUTE_TYPE})...")
             _model = WhisperModel(
-                _MODEL_SIZE,
-                device       = _DEVICE,
-                compute_type = _COMPUTE_TYPE,
+                target,
+                device=_DEVICE,
+                compute_type=_COMPUTE_TYPE,
             )
-            log.info(f"[STT] Whisper ready ({_MODEL_SIZE}).")
+            _loaded_model_size = target
+            log.info(f"[STT] Whisper ready ({target}).")
             return True
         except Exception as e:
-            log.error(f"[STT] Failed to load Whisper: {e}")
+            log.error(f"[STT] Failed to load Whisper '{target}': {e}")
             return False
 
 
 def preload() -> None:
-    """Pre-load model in background so first command isn't delayed."""
     threading.Thread(target=load_model, daemon=True, name="Whisper-Loader").start()
 
 
@@ -44,37 +59,61 @@ def is_ready() -> bool:
     return _model is not None
 
 
-# ── Audio conversion ─────────────────────────────────────────
+# ── Audio normalization helpers ─────────────────────────────
 
-def _to_numpy(audio: sr.AudioData) -> np.ndarray:
-    """Convert sr.AudioData → float32 numpy array at 16 kHz."""
+def _to_numpy(audio: sr.AudioData | np.ndarray) -> np.ndarray:
+    """Convert sr.AudioData or numpy array -> float32 mono array in [-1.0, 1.0]."""
+    if isinstance(audio, np.ndarray):
+        if audio.dtype == np.float32:
+            return audio
+        if audio.dtype == np.int16:
+            return audio.astype(np.float32) / 32768.0
+        return audio.astype(np.float32)
     wav_bytes = audio.get_wav_data(convert_rate=16000, convert_width=2)
-    samples   = np.frombuffer(wav_bytes, dtype=np.int16).astype(np.float32)
+    samples = np.frombuffer(wav_bytes, dtype=np.int16).astype(np.float32)
     return samples / 32768.0
 
-# ── Energy gate ───────────────────────────────────────────────
-# Root cause of repeated hallucinations ("trial", etc.): continuous
-# low-level ambient noise (fan cycling, ANC mic self-noise, coil
-# whine) sits just above energy_threshold, so sr.listen() never
-# detects a real pause and always records the full phrase_time_limit.
-# Whisper then hallucinates the same word from that noise floor.
-#
-# This gate checks actual audio LOUDNESS (RMS) regardless of what
-# word gets transcribed — real speech is meaningfully louder than
-# background hum, even when the hum crosses the (low) energy_threshold.
 
-_MIN_RMS_ENERGY = 0.012   # tune via logged values if hallucinations persist
+def _to_wav_bytes(audio: sr.AudioData | np.ndarray, sample_rate: int = 16000) -> bytes:
+    """Convert sr.AudioData or numpy array -> in-memory 16kHz 16-bit PCM WAV bytes."""
+    if not isinstance(audio, np.ndarray):
+        return audio.get_wav_data(convert_rate=sample_rate, convert_width=2)
+    if audio.dtype == np.int16:
+        pcm = audio
+    else:
+        clipped = np.clip(audio, -1.0, 1.0)
+        pcm = (clipped * 32767.0).astype(np.int16)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm.tobytes())
+    return buf.getvalue()
+
+
+def to_sr_audio(audio: sr.AudioData | np.ndarray, sample_rate: int = 16000) -> sr.AudioData:
+    """Convert numpy array -> sr.AudioData for SpeechRecognition Google fallback."""
+    if isinstance(audio, sr.AudioData):
+        return audio
+    if audio.dtype == np.int16:
+        pcm = audio
+    else:
+        pcm = (np.clip(audio, -1.0, 1.0) * 32767.0).astype(np.int16)
+    return sr.AudioData(pcm.tobytes(), sample_rate, 2)
+
+
+# ── Energy gate ─────────────────────────────────────────────
+_MIN_RMS_ENERGY = 0.0045
+
 
 def _rms_energy(samples: np.ndarray) -> float:
     if len(samples) == 0:
         return 0.0
     return float(np.sqrt(np.mean(np.square(samples, dtype=np.float64))))
 
-# ── NOVA vocabulary prompt ───────────────────────────────────
-# Groq hard limit: 896 characters. Keep this short — a vocabulary
-# hint, not a manual. Also used as initial_prompt for LOCAL Whisper
-# only (never passed to Groq — see _transcribe_groq for why).
 
+# ── Vocabulary prompt (local Whisper only) ──────────────────
 CONTACT_NAMES = "Raj, Priya, Amit, Rohan, Ananya"
 
 _NOVA_PROMPT = (
@@ -83,21 +122,12 @@ _NOVA_PROMPT = (
     "volume up, volume down, set volume to fifty, brightness, screenshot, "
     "what is the weather, what time is it, check battery, "
     "play music, pause music, next song, previous song, "
-    "morning briefing, daily briefing, give me my briefing, "
-    "check my emails, read my emails, send email, "
-    "what's on my calendar, add to my calendar, create an event, "
-    "write code, run code, explain code, create HTML page, build website, "
-    "remind me to, add to my to-do list, "
-    "search Amazon for, search LinkedIn for, browse to, "
-    "see the clipboard, what did I copy, smart clipboard, "
-    "record morning routine, run morning routine, stop recording, list routines, "
-    "add a voice note, read my journal, "
-    "switch to Gemini, switch to Groq, switch to Ollama, "
-    "remember that, what do you know about me, performance stats."
+    "morning briefing, daily briefing, check my emails, send email, "
+    "what's on my calendar, add to my calendar, write code, run code, "
+    "remind me to, add to my to-do list, search Amazon for, "
+    "see the clipboard, record morning routine, stop recording, "
+    "add a voice note, read my journal, switch to Gemini, Groq, Ollama."
 )
-
-
-# ── Hallucination filters ────────────────────────────────────
 
 _HALLUCINATIONS = frozenset({
     "", ".", "..", "...", "you", "thank you", "thanks",
@@ -107,72 +137,47 @@ _HALLUCINATIONS = frozenset({
     "mumbai, india.", "mumbai, india", "contacts.", "contacts",
     "mailand, the", "mardi, india.", "mardi, india",
     "and the", "and the.", "i'm going to go.", "i'm going to go",
-    "be your name", "maddin", "mailand","trial", "trial.", "trials",
+    "be your name", "maddin", "mailand", "trial", "trial.", "trials",
 })
 
-# Known artifacts from truly silent/near-silent audio in sleep mode —
-# confirmed via testing with headphones (no ambient noise at all):
-# greedy/low-beam decoding on silence reliably collapses onto the
-# same arbitrary token every time. This is an algorithmic quirk of
-# Whisper on near-zero-signal input, not real transcription.
 _SILENCE_ARTIFACTS = frozenset({
     "trial", "trials", "you", "thank you", "bye", "",
 })
 
 
 def _is_repetitive(text: str) -> bool:
-    """Detect looping hallucination — 'X. X. X. X.' pattern."""
     words = text.split()
     if len(words) < 12:
         return False
-    chunk     = max(4, len(words) // 3)
-    first     = " ".join(words[:chunk]).lower()
+    chunk = max(4, len(words) // 3)
+    first = " ".join(words[:chunk]).lower()
     remainder = " ".join(words[chunk:]).lower()
     return first in remainder
 
 
-# ── Groq hosted Whisper (primary, online) ────────────────────
+# ── Groq hosted Whisper (primary, online, zero disk I/O) ─────
 
-def _transcribe_groq(audio: sr.AudioData) -> str:
-    """
-    Transcribe using Groq's hosted whisper-large-v3-turbo.
-
-    NO initial_prompt — passing _NOVA_PROMPT here previously caused
-    Groq to hallucinate prompt vocabulary as fake commands on silent/
-    noisy audio (confirmed root cause from earlier session logs).
-    Local faster-whisper is safe with the prompt because we apply
-    segment-level confidence filtering after the fact; Groq's plain-
-    string response format gives us nothing to filter against.
-    """
-    import os
-    import tempfile
-    from groq import Groq
-    from config.settings import GROQ_API_KEY
-
+def _transcribe_groq(audio: sr.AudioData | np.ndarray) -> str:
     if not GROQ_API_KEY:
         return ""
 
-    wav_bytes = audio.get_wav_data(convert_rate=16000, convert_width=2)
-    if len(wav_bytes) < 25600:   # < 0.8s — likely echo/noise, not speech
+    wav_bytes = _to_wav_bytes(audio)
+    if len(wav_bytes) < 22400:   # < ~0.7s PCM
         return ""
 
-    tmp_path = None
     try:
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
-            f.write(wav_bytes)
-            tmp_path = f.name
+        from core.engine import get_groq_client
+        client = get_groq_client()
+        response = client.audio.transcriptions.create(
+            file=("audio.wav", wav_bytes),
+            model="whisper-large-v3-turbo",
+            language="en",
+            response_format="text",
+        )
 
-        client = Groq(api_key=GROQ_API_KEY)
-        with open(tmp_path, "rb") as f:
-            response = client.audio.transcriptions.create(
-                file            = ("audio.wav", f.read()),
-                model           = "whisper-large-v3-turbo",
-                language        = "en",
-                response_format = "text",
-            )
-
-        text = (response if isinstance(response, str) else
-                getattr(response, "text", "")).strip()
+        text = (
+            response if isinstance(response, str) else getattr(response, "text", "")
+        ).strip()
 
         if not text:
             return ""
@@ -184,21 +189,22 @@ def _transcribe_groq(audio: sr.AudioData) -> str:
 
         words = text.split()
         if len(words) < 2:
-            log.debug(f"[STT] Groq: too short ({len(words)} words) '{text}'")
-            return ""
-        if len(words) > 20:
+            # Allow recognized 1-word commands ("nova", "sora", "mute", "unmute", "pause", "next", "stop")
+            if normalised not in {"nova", "sora", "mute", "unmute", "pause", "resume", "next", "stop", "weather", "time", "date", "battery", "help", "briefing"}:
+                log.debug(f"[STT] Groq: too short ({len(words)} words) '{text}'")
+                return ""
+        if len(words) > 25:
             log.debug(f"[STT] Groq: too long ({len(words)} words), likely noise")
             return ""
 
-        from collections import Counter
-        word_counts       = Counter(w.lower().strip(".,!?") for w in words)
-        top_word, top_ct  = word_counts.most_common(1)[0]
+        word_counts = Counter(w.lower().strip(".,!?") for w in words)
+        _, top_ct = word_counts.most_common(1)[0]
         if top_ct / len(words) > 0.35 and len(words) >= 4:
             log.debug(f"[STT] Groq: repetition loop detected '{text[:50]}'")
             return ""
 
         if _is_repetitive(text):
-            log.debug(f"[STT] Groq: repetitive pattern detected")
+            log.debug("[STT] Groq: repetitive pattern detected")
             return ""
 
         log.debug(f"[STT] Groq Whisper: '{text}'")
@@ -209,37 +215,23 @@ def _transcribe_groq(audio: sr.AudioData) -> str:
         if "400" in err or "invalid_request" in err.lower():
             log.debug(f"[STT] Groq 400 (bad audio): {err[:80]}")
         elif "429" in err or "rate_limit" in err.lower():
-            import re
             wait_match = re.search(r"Please try again in ([\d.]+)s", err)
             wait = float(wait_match.group(1)) if wait_match else 30.0
             log.warning(f"[STT] Groq rate limited — retry in {wait:.0f}s")
         elif "401" in err or "authentication" in err.lower():
             log.error("[STT] Groq API key invalid — check GROQ_API_KEY in .env")
         elif "503" in err or "502" in err or "unavailable" in err.lower():
-            log.debug(f"[STT] Groq server unavailable — using local Whisper")
+            log.debug("[STT] Groq server unavailable — using local Whisper")
         else:
             log.debug(f"[STT] Groq unavailable: {err[:80]}")
         return ""
 
-    finally:
-        if tmp_path:
-            try:
-                os.remove(tmp_path)
-            except Exception:
-                pass
 
+# ── Main command transcription (active mode) ────────────────
 
-# ── Main command transcription (active mode) ─────────────────
-
-def transcribe(audio: sr.AudioData) -> str:
-    """
-    Full command transcription: Groq (fast, accurate) → local Whisper
-    (offline fallback). Used only in ACTIVE mode.
-    """
-    global _model
-
-    # ── Energy gate — reject before wasting an API call ──
-    rms = _rms_energy(_to_numpy(audio))
+def transcribe(audio: sr.AudioData | np.ndarray) -> str:
+    audio_np = _to_numpy(audio)
+    rms = _rms_energy(audio_np)
     if rms < _MIN_RMS_ENERGY:
         log.debug(f"[STT] Rejected: audio too quiet (RMS {rms:.4f} < {_MIN_RMS_ENERGY})")
         return ""
@@ -250,46 +242,35 @@ def transcribe(audio: sr.AudioData) -> str:
         return text
 
     log.debug("[STT] Groq unavailable — using local Whisper")
-
-    if _model is None:
-        if not load_model():
-            return ""
+    if not load_model():
+        return ""
 
     try:
-        audio_np = _to_numpy(audio)
         if len(audio_np) < 8000:
             return ""
 
         with _model_lock:
-            segments, info = _model.transcribe(
+            segments, _ = _model.transcribe(
                 audio_np,
-                language                   = "en",
-                beam_size                  = 5,
-                vad_filter                 = True,
-                vad_parameters             = dict(
-                    min_silence_duration_ms = 400,
-                    speech_pad_ms           = 300,
-                ),
-                condition_on_previous_text = False,
-                temperature                = 0.0,
-                initial_prompt             = _NOVA_PROMPT,
+                language="en",
+                beam_size=5,
+                vad_filter=True,
+                vad_parameters=dict(min_silence_duration_ms=400, speech_pad_ms=300),
+                condition_on_previous_text=False,
+                temperature=0.0,
+                initial_prompt=_NOVA_PROMPT,
             )
 
-        parts = []
-        for seg in segments:
-            if seg.avg_logprob < -0.8:
-                continue
-            if seg.no_speech_prob > 0.7:
-                continue
-            parts.append(seg.text.strip())
-
+        parts = [
+            seg.text.strip()
+            for seg in segments
+            if seg.avg_logprob >= -0.8 and seg.no_speech_prob <= 0.7
+        ]
         text = " ".join(parts).strip()
 
         if text.lower().rstrip(".!? ") in _HALLUCINATIONS:
             return ""
-        if len(text.split()) > 20:
-            return ""
-        if _is_repetitive(text):
+        if len(text.split()) > 25 or _is_repetitive(text):
             return ""
 
         if text:
@@ -301,59 +282,34 @@ def transcribe(audio: sr.AudioData) -> str:
         return ""
 
 
-# ── Wake word transcription (sleep mode) ──────────────────────
+# ── Wake word transcription (sleep mode, local only) ────────
 
-def transcribe_wake_word(audio: sr.AudioData) -> str:
-    """
-    Fast local-only transcription used ONLY in sleep mode.
-    Local Whisper only — zero API cost while sleeping.
-
-    beam_size=3 (not 1): greedy decoding (beam_size=1) on truly
-    silent audio reliably hallucinates the SAME word every call
-    (observed: 'trial' repeating every ~5s with headphones on and
-    zero ambient noise). Wider beam search + no_speech_threshold
-    correctly identifies silence instead of guessing a token.
-    """
-    global _model
-
-    if _model is None:
-        if not load_model():
-            return ""
+def transcribe_wake_word(audio: sr.AudioData | np.ndarray) -> str:
+    if not load_model():
+        return ""
 
     try:
-        wav_bytes = audio.get_wav_data(convert_rate=16000, convert_width=2)
-        if len(wav_bytes) < 8000:
+        audio_np = _to_numpy(audio)
+        if len(audio_np) < 6400:
             return ""
 
-        audio_np = _to_numpy(audio)
-
-        # ── Energy gate — same protection as active-mode transcribe() ──
         rms = _rms_energy(audio_np)
         if rms < _MIN_RMS_ENERGY:
-            log.debug(f"[STT] Wake: rejected — audio too quiet (RMS {rms:.4f})")
             return ""
 
         with _model_lock:
-            segments, info = _model.transcribe(
+            segments, _ = _model.transcribe(
                 audio_np,
-                language                   = "en",
-                beam_size                  = 3,
-                vad_filter                 = True,
-                vad_parameters             = dict(
-                    min_silence_duration_ms = 300,
-                    speech_pad_ms           = 100,
-                ),
-                condition_on_previous_text = False,
-                temperature                = 0.0,
-                no_speech_threshold        = 0.6,
+                language="en",
+                beam_size=3,
+                vad_filter=True,
+                vad_parameters=dict(min_silence_duration_ms=300, speech_pad_ms=100),
+                condition_on_previous_text=False,
+                temperature=0.0,
+                no_speech_threshold=0.6,
             )
 
-        parts = []
-        for seg in segments:
-            if seg.no_speech_prob > 0.5:
-                continue
-            parts.append(seg.text.strip())
-
+        parts = [seg.text.strip() for seg in segments if seg.no_speech_prob <= 0.5]
         text = " ".join(parts).strip().lower()
 
         if text in _SILENCE_ARTIFACTS:

@@ -12,12 +12,17 @@ TRIGGERS = (
     "find file", "open file", "make folder", "create folder",
 )
 
+def _shell_folder(name: str) -> Path:
+    from core.storage import get_windows_folder
+    return get_windows_folder(name)
+
+
 def _resolve(path_str: str) -> Path:
     p = path_str.strip().lower()
     replacements = {
-        "desktop":   os.path.join(os.path.expanduser("~"), "Desktop"),
+        "desktop":   str(_shell_folder("desktop")),
         "downloads": os.path.join(os.path.expanduser("~"), "Downloads"),
-        "documents": os.path.join(os.path.expanduser("~"), "Documents"),
+        "documents": str(_shell_folder("documents")),
         "pictures":  os.path.join(os.path.expanduser("~"), "Pictures"),
         "music":     os.path.join(os.path.expanduser("~"), "Music"),
         "videos":    os.path.join(os.path.expanduser("~"), "Videos"),
@@ -100,7 +105,7 @@ def handle_files(command: str) -> bool:
         if not fname:
             speak("What should I name the file?")
             return True
-        desktop = Path.home() / "Desktop"
+        desktop = _shell_folder("desktop")
         fpath   = desktop / fname
         try:
             fpath.touch()
@@ -121,7 +126,7 @@ def handle_files(command: str) -> bool:
         if not fname:
             speak("What should I name the folder?")
             return True
-        desktop = Path.home() / "Desktop"
+        desktop = _shell_folder("desktop")
         fpath   = desktop / fname
         try:
             fpath.mkdir(parents=True, exist_ok=True)
@@ -143,10 +148,10 @@ def handle_files(command: str) -> bool:
             speak("Which file would you like me to read?")
             return True
         try:
-            desktop = Path.home() / "Desktop"
+            desktop = _shell_folder("desktop")
             fpath   = desktop / fname
             if not fpath.exists():
-                fpath = Path.home() / "Documents" / fname
+                fpath = _shell_folder("documents") / fname
             if fpath.exists():
                 content = fpath.read_text(encoding="utf-8", errors="ignore")
                 if len(content) > 500:

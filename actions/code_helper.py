@@ -14,23 +14,8 @@ from core.logger import log
 # ── Workspace ──────────────────────────────────────────────
 
 def _get_desktop() -> Path:
-    """
-    Returns the actual Desktop path on Windows.
-    Handles OneDrive redirection (C:/Users/X/OneDrive/Desktop)
-    which breaks Path.home() / 'Desktop'.
-    """
-    try:
-        with winreg.OpenKey(
-            winreg.HKEY_CURRENT_USER,
-            r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders"
-        ) as key:
-            desktop = winreg.QueryValueEx(key, "Desktop")[0]
-            p = Path(desktop)
-            if p.exists():
-                return p
-    except Exception:
-        pass
-    return Path.home() / "Desktop"
+    from core.storage import get_windows_folder
+    return get_windows_folder("desktop")
 
 
 # Create workspace folder on import

@@ -112,6 +112,21 @@ def handle_spotify(command: str) -> bool:
         log.error(f"[Spotify Error] {e}")
         speak("Spotify error. Make sure Spotify is open on a device.")
     except Exception as e:
-        log.error(f"[Spotify Error] {e}")
-        speak("Something went wrong with Spotify.")
+        err = str(e)
+        log.error(f"[Spotify Error] {err}")
+        if "invalid_grant" in err.lower() or "refresh token" in err.lower():
+            global _sp, _sp_failed
+            _sp = None
+            _sp_failed = False
+            from pathlib import Path
+            from config.settings import BASE_DIR
+            cache_file = BASE_DIR / ".cache"
+            if cache_file.exists():
+                try:
+                    cache_file.unlink()
+                except OSError:
+                    pass
+            speak("Your Spotify session expired and was cleared. Try your Spotify command again to sign back in.")
+        else:
+            speak("Something went wrong with Spotify.")
     return True
