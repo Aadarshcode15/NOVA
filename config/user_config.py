@@ -41,6 +41,12 @@ DEFAULTS: dict[str, Any] = {
         "moonshine_arch":        "medium-streaming",
         "vad_enabled":           True,
         "whisper_model":         "small.en",
+        "nova_tts_engine":       "edge",        # "edge" | "kokoro"
+        "sora_tts_engine":       "kokoro",      # "kokoro" | "edge"
+        "nova_edge_voice":       "en-US-AndrewNeural",
+        "nova_kokoro_voice":     "am_michael+am_fenrir",
+        "sora_kokoro_voice":     "af_heart",
+        "sora_edge_voice":       "en-US-AvaNeural",
         "energy_threshold":      600,
         "mic_device_index":      MIC_DEVICE_INDEX,
         "tts_speed":             TTS_SPEED,

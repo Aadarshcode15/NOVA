@@ -27,12 +27,17 @@ import speech_recognition as sr
 from config import user_config
 from config.settings import (
     ACTIVE_DURATION_SECS,
+    GEMINI_API_KEY,
     MIC_DEVICE_INDEX,
     NOVA_NAME,
     NOVA_VOICE_EDGE,
+    NOVA_VOICE_EDGE_HI,
+    NOVA_VOICE_EDGE_MR,
     SAMPLE_RATE,
     SORA_NAME,
     SORA_VOICE_EDGE,
+    SORA_VOICE_EDGE_HI,
+    SORA_VOICE_EDGE_MR,
     TTS_SPEED,
 )
 from core import perf, stt_engine
@@ -239,28 +244,51 @@ def detect_lang_switch(command: str):
 
 
 # ── TTS Voices & Engine ─────────────────────────────────────
-KOKORO_VOICE_NOVA_EN = "bm_george"
+KOKORO_VOICE_NOVA_EN = "am_michael+am_fenrir"
 KOKORO_VOICE_SORA_EN = "af_heart"
 KOKORO_VOICE_NOVA_HI = "hm_omega"
 KOKORO_VOICE_SORA_HI = "hf_alpha"
+GEMINI_VOICE_NOVA    = "Charon"
+GEMINI_VOICE_SORA    = "Aoede"
+
+_edge_cooldown_until: float = 0.0
+_gemini_tts_cooldown_until: float = 0.0
+_kokoro_blend_cache: dict[str, np.ndarray] = {}
 
 
 def get_voice_ids(asst: str) -> tuple[str, str]:
     lang = get_lang()
-    is_indic = lang in ("hi", "mr")
-    kokoro_id = (
-        (KOKORO_VOICE_NOVA_HI if asst == "nova" else KOKORO_VOICE_SORA_HI) if is_indic
-        else (KOKORO_VOICE_NOVA_EN if asst == "nova" else KOKORO_VOICE_SORA_EN)
-    )
     if lang == "hi":
-        from config.settings import NOVA_VOICE_EDGE_HI, SORA_VOICE_EDGE_HI
-        edge_id = NOVA_VOICE_EDGE_HI if asst == "nova" else SORA_VOICE_EDGE_HI
-    elif lang == "mr":
-        from config.settings import NOVA_VOICE_EDGE_MR, SORA_VOICE_EDGE_MR
-        edge_id = NOVA_VOICE_EDGE_MR if asst == "nova" else SORA_VOICE_EDGE_MR
+        k_id = KOKORO_VOICE_NOVA_HI if asst == "nova" else KOKORO_VOICE_SORA_HI
+        e_id = NOVA_VOICE_EDGE_HI if asst == "nova" else SORA_VOICE_EDGE_HI
+        return k_id, e_id
+    if lang == "mr":
+        k_id = KOKORO_VOICE_NOVA_HI if asst == "nova" else KOKORO_VOICE_SORA_HI
+        e_id = NOVA_VOICE_EDGE_MR if asst == "nova" else SORA_VOICE_EDGE_MR
+        return k_id, e_id
+    if asst == "nova":
+        k_id = str(user_config.get("voice.nova_kokoro_voice", KOKORO_VOICE_NOVA_EN) or KOKORO_VOICE_NOVA_EN).strip()
+        e_id = str(user_config.get("voice.nova_edge_voice", NOVA_VOICE_EDGE) or NOVA_VOICE_EDGE).strip()
     else:
-        edge_id = NOVA_VOICE_EDGE if asst == "nova" else SORA_VOICE_EDGE
-    return kokoro_id, edge_id
+        k_id = str(user_config.get("voice.sora_kokoro_voice", KOKORO_VOICE_SORA_EN) or KOKORO_VOICE_SORA_EN).strip()
+        e_id = str(user_config.get("voice.sora_edge_voice", SORA_VOICE_EDGE) or SORA_VOICE_EDGE).strip()
+    return k_id, e_id
+
+
+def get_tts_plan(asst: str) -> list[tuple[str, str]]:
+    """Return ordered [(provider, voice_id), ...] respecting language & persona TTS settings."""
+    lang = get_lang()
+    k_id, e_id = get_voice_ids(asst)
+    g_id = GEMINI_VOICE_NOVA if asst == "nova" else GEMINI_VOICE_SORA
+    if lang in ("hi", "mr"):
+        return [("edge", e_id), ("gemini", g_id), ("kokoro", k_id)]
+    if asst == "nova":
+        pref = str(user_config.get("voice.nova_tts_engine", "edge") or "edge").strip().lower()
+    else:
+        pref = str(user_config.get("voice.sora_tts_engine", "kokoro") or "kokoro").strip().lower()
+    if pref == "edge":
+        return [("edge", e_id), ("kokoro", k_id), ("gemini", g_id)]
+    return [("kokoro", k_id), ("edge", e_id), ("gemini", g_id)]
 
 
 _kokoro_model = None
@@ -285,11 +313,47 @@ def _init_kokoro() -> bool:
         return False
 
 
-def _clean_for_tts(text: str) -> str:
-    text = re.sub(r"[\u0900-\u097F]+", "", text)
-    text = re.sub(r"[^\x00-\x7F]+", " ", text)
-    text = re.sub(r"\s+", " ", text).strip()
-    return text if text else "Sorry, I could not process that."
+def _clean_for_tts(text: str, keep_unicode: bool = False) -> str:
+    cleaned = re.sub(r"[*_`~#>]+", " ", text or "")
+    if not keep_unicode:
+        cleaned = re.sub(r"[\u0900-\u097F]+", "", cleaned)
+        cleaned = re.sub(r"[^\x00-\x7F]+", " ", cleaned)
+    else:
+        # Strip emojis/control chars while preserving Latin + Devanagari script & basic punctuation
+        cleaned = re.sub(r"[^\w\s.,!?;:'\"()\-\u0900-\u097F]", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned if cleaned else "Sorry, I could not process that."
+
+
+def _kokoro_lang_for(voice_id: str, lang_mode: str) -> str:
+    if lang_mode in ("hi", "mr") or voice_id.startswith(("hm_", "hf_")):
+        return "hi"
+    if voice_id.startswith(("bm_", "bf_")):
+        return "en-gb"
+    return "en-us"
+
+
+def _resolve_kokoro_voice(voice_id: str):
+    """Resolve single Kokoro voice string or '+' blended vector (e.g. 'am_michael+am_fenrir')."""
+    if "+" not in voice_id or _kokoro_model is None:
+        return voice_id
+    if voice_id in _kokoro_blend_cache:
+        return _kokoro_blend_cache[voice_id]
+    parts = [p.strip() for p in voice_id.split("+") if p.strip()]
+    vecs = []
+    for p in parts:
+        try:
+            vecs.append(_kokoro_model.get_voice_style(p))
+        except Exception:
+            pass
+    if not vecs:
+        return parts[0] if parts else "am_michael"
+    if len(vecs) == 2:
+        blended = (0.60 * vecs[0] + 0.40 * vecs[1]).astype(np.float32)
+    else:
+        blended = np.mean(vecs, axis=0).astype(np.float32)
+    _kokoro_blend_cache[voice_id] = blended
+    return blended
 
 
 try:
@@ -419,10 +483,12 @@ def _speak_kokoro(text: str, voice_id: str) -> bool:
         if _kokoro_model is None and not _init_kokoro():
             return False
     try:
-        clean = _clean_for_tts(text)
+        k_lang = _kokoro_lang_for(voice_id, get_lang())
+        clean = _clean_for_tts(text, keep_unicode=(k_lang == "hi"))
         speed = float(user_config.get("voice.tts_speed", TTS_SPEED) or TTS_SPEED)
+        style = _resolve_kokoro_voice(voice_id)
         samples, sr_rate = _kokoro_model.create(
-            clean, voice=voice_id, speed=max(0.7, min(1.6, speed)), lang="en-us"
+            clean, voice=style, speed=max(0.75, min(1.55, speed)), lang=k_lang
         )
         _play_samples_with_meter(np.asarray(samples, dtype=np.float32), sr_rate)
         return True
@@ -431,44 +497,152 @@ def _speak_kokoro(text: str, voice_id: str) -> bool:
         return False
 
 
-def _speak_edge(text: str, voice: str) -> None:
-    import edge_tts
+def _decode_mp3_bytes_to_pcm(mp3_bytes: bytes, target_sr: int = 24000) -> tuple[np.ndarray, int] | None:
+    try:
+        import av
+        with av.open(io.BytesIO(mp3_bytes), format="mp3") as container:
+            st = container.streams.audio[0]
+            resampler = av.AudioResampler(format="flt", layout="mono", rate=target_sr)
+            chunks = [
+                frame_out.to_ndarray().reshape(-1)
+                for pkt in container.demux(st)
+                for dec in pkt.decode()
+                for frame_out in resampler.resample(dec)
+            ]
+            # Flush resampler tail cleanly
+            for frame_out in resampler.resample(None):
+                chunks.append(frame_out.to_ndarray().reshape(-1))
+        if not chunks:
+            return None
+        return np.concatenate(chunks).astype(np.float32), target_sr
+    except Exception:
+        return None
 
-    async def _synth() -> str:
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as f:
-            tmp = f.name
-        await edge_tts.Communicate(text, voice).save(tmp)
-        return tmp
 
-    tmp = None
+def _speak_edge(text: str, voice: str) -> bool:
+    global _edge_cooldown_until
+    if time.time() < _edge_cooldown_until:
+        return False
+    clean = _clean_for_tts(text, keep_unicode=True)
+    if not clean:
+        return False
+    speed = float(user_config.get("voice.tts_speed", TTS_SPEED) or TTS_SPEED)
+    rate_pct = max(-35, min(50, int(round((speed - 1.0) * 100))))
+    rate_str = f"{rate_pct:+d}%"
+
+    async def _fetch_mp3() -> bytes:
+        import edge_tts
+        buf = io.BytesIO()
+        async for chunk in edge_tts.Communicate(clean, voice, rate=rate_str).stream():
+            if _tts_abort.is_set():
+                return b""
+            if chunk.get("type") == "audio":
+                buf.write(chunk["data"])
+        return buf.getvalue()
+
     try:
         loop = asyncio.new_event_loop()
         try:
-            tmp = loop.run_until_complete(_synth())
+            mp3_bytes = loop.run_until_complete(asyncio.wait_for(_fetch_mp3(), timeout=12.0))
         finally:
             loop.close()
 
-        pygame.mixer.music.load(tmp)
+        if _tts_abort.is_set():
+            return True
+        if not mp3_bytes:
+            return False
+
+        decoded = _decode_mp3_bytes_to_pcm(mp3_bytes, target_sr=24000)
+        if decoded is not None:
+            samples, sr_rate = decoded
+            _play_samples_with_meter(samples, sr_rate)
+            return True
+
+        # Fallback: direct in-memory MP3 playback in pygame if PyAV unavailable
+        buf = io.BytesIO(mp3_bytes)
+        pygame.mixer.music.load(buf, "mp3")
         pygame.mixer.music.play()
         while pygame.mixer.music.get_busy():
             if _tts_abort.is_set():
                 pygame.mixer.music.stop()
                 break
-            _fire("audio_level", 0.55)
+            _fire("audio_level", 0.45)
             time.sleep(0.04)
         _fire("audio_level", 0.0)
         try:
             pygame.mixer.music.unload()
         except Exception:
             pass
+        return True
     except Exception as e:
-        log.error(f"[Edge TTS Error] {e}")
-    finally:
-        if tmp:
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
+        _edge_cooldown_until = time.time() + 20.0
+        log.warning(f"[Edge TTS] Unavailable ({e}) — switching to fallback for 20s")
+        return False
+
+
+def _speak_gemini_tts(text: str, voice_name: str) -> bool:
+    global _gemini_tts_cooldown_until
+    if not GEMINI_API_KEY or time.time() < _gemini_tts_cooldown_until:
+        return False
+    if _tts_abort.is_set():
+        return True
+    clean = _clean_for_tts(text, keep_unicode=True)
+    if not clean:
+        return False
+    lang = get_lang()
+    prefix = (
+        "Speak naturally in conversational Hindi without adding extra words: " if lang == "hi"
+        else "Speak naturally in conversational Marathi without adding extra words: " if lang == "mr"
+        else "Read aloud naturally and concisely without adding extra words: "
+    )
+    try:
+        from google.genai import types
+        from core.engine import get_gemini_client
+        client = get_gemini_client()
+        resp = client.models.generate_content(
+            model="gemini-2.5-flash-preview-tts",
+            contents=f"{prefix}{clean}",
+            config=types.GenerateContentConfig(
+                response_modalities=["AUDIO"],
+                speech_config=types.SpeechConfig(
+                    voice_config=types.VoiceConfig(
+                        prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice_name)
+                    )
+                ),
+            ),
+        )
+        if _tts_abort.is_set():
+            return True
+        cands = getattr(resp, "candidates", None) or []
+        parts = getattr(cands[0].content, "parts", None) if cands else None
+        inline = getattr(parts[0], "inline_data", None) if parts else None
+        pcm_bytes = getattr(inline, "data", None) if inline else None
+        if not pcm_bytes:
+            return False
+        mime = str(getattr(inline, "mime_type", "") or "")
+        m_rate = re.search(r"rate=(\d+)", mime)
+        sr_rate = int(m_rate.group(1)) if m_rate else 24000
+        samples = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+        _play_samples_with_meter(samples, sr_rate)
+        return True
+    except Exception as e:
+        err = str(e)
+        if "429" in err or "resource_exhausted" in err.lower() or "quota" in err.lower():
+            _gemini_tts_cooldown_until = time.time() + 45.0
+        log.warning(f"[Gemini TTS] Fallback error: {err[:120]}")
+        return False
+
+
+def _speak_with_plan(text: str, asst: str) -> None:
+    for provider, voice_id in get_tts_plan(asst):
+        if _tts_abort.is_set():
+            return
+        if provider == "edge" and _speak_edge(text, voice_id):
+            return
+        if provider == "kokoro" and _speak_kokoro(text, voice_id):
+            return
+        if provider == "gemini" and _speak_gemini_tts(text, voice_id):
+            return
 
 
 def _tts_worker() -> None:
@@ -486,7 +660,6 @@ def _tts_worker() -> None:
             continue
 
         _active_tts_turn_id = turn_id
-        kokoro_v, edge_v = get_voice_ids(asst)
         who = NOVA_NAME if asst == "nova" else SORA_NAME
         log.info(f"[{who}] {text}")
         set_state(VoiceState.SPEAKING)
@@ -497,8 +670,7 @@ def _tts_worker() -> None:
             perf.end_turn(turn_id=turn_id)
 
         try:
-            if not _speak_kokoro(text, kokoro_v):
-                _speak_edge(text, edge_v)
+            _speak_with_plan(text, asst)
         except Exception as e:
             log.error(f"[TTS Worker Error] {e}")
         finally:
@@ -561,7 +733,7 @@ _SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+")
 
 
 def _split_for_tts(text: str) -> list[str]:
-    if len(text) <= 90:
+    if len(text) <= 160:
         return [text]
     raw_parts = _SENTENCE_SPLIT.split(text)
     result, buffer = [], ""
@@ -570,7 +742,7 @@ def _split_for_tts(text: str) -> list[str]:
         if not part:
             continue
         candidate = f"{buffer} {part}".strip() if buffer else part
-        if len(candidate) >= 50:
+        if len(candidate) >= 150:
             result.append(candidate)
             buffer = ""
         else:
@@ -1338,11 +1510,12 @@ def _process_active_utterance(
     if new_lang is not None:
         set_lang(new_lang)
         asst = get_assistant()
-        msg = (
-            "Theek hai, ab main Hindi mein baat karunga." if new_lang == "hi"
-            else "Theek aahe, aata mi Marathi madhye bolto." if new_lang == "mr"
-            else "Switched back to English."
-        )
+        if new_lang == "hi":
+            msg = "ठीक है, अब मैं हिंदी में बात करूँगा।" if asst == "nova" else "ठीक है, अब मैं हिंदी में बात करूँगी।"
+        elif new_lang == "mr":
+            msg = "ठीक आहे, आता मी मराठीत बोलतो." if asst == "nova" else "ठीक आहे, आता मी मराठीत बोलते."
+        else:
+            msg = "Switched back to English."
         speak(msg, asst)
         _reset_activity_timer()
         set_state(VoiceState.LISTENING)

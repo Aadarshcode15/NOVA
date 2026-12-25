@@ -213,6 +213,48 @@ class SettingsPanel(QDialog):
         self._whisper_combo.setCurrentText(v.get("whisper_model", "small.en"))
         lay.addWidget(self._row("Local Whisper backup", self._whisper_combo))
 
+        self._nova_tts_combo = QComboBox()
+        self._nova_tts_combo.addItem("Edge Neural (Natural Male, Default)", "edge")
+        self._nova_tts_combo.addItem("Kokoro ONNX (Local Offline)", "kokoro")
+        nt_idx = max(0, self._nova_tts_combo.findData(str(v.get("nova_tts_engine", "edge"))))
+        self._nova_tts_combo.setCurrentIndex(nt_idx)
+        lay.addWidget(self._row("NOVA voice engine", self._nova_tts_combo))
+
+        self._nova_edge_combo = QComboBox()
+        for vid, label in [
+            ("en-US-AndrewNeural", "Andrew — Warm Natural Male (en-US)"),
+            ("en-US-SteffanNeural", "Steffan — Crisp Clear Male (en-US)"),
+            ("en-IN-PrabhatNeural", "Prabhat — Indian English Male (en-IN)"),
+            ("en-US-BrianNeural", "Brian — Steady Male (en-US)"),
+            ("en-GB-RyanNeural", "Ryan — British Male (en-GB)"),
+            ("en-US-AndrewMultilingualNeural", "Andrew Multilingual (High Expressiveness)"),
+        ]:
+            self._nova_edge_combo.addItem(label, vid)
+        ne_idx = max(0, self._nova_edge_combo.findData(str(v.get("nova_edge_voice", "en-US-AndrewNeural"))))
+        self._nova_edge_combo.setCurrentIndex(ne_idx)
+        lay.addWidget(self._row("NOVA Edge voice", self._nova_edge_combo))
+
+        self._nova_kokoro_combo = QComboBox()
+        for vid, label in [
+            ("am_michael+am_fenrir", "Michael + Fenrir Blend (Warm Offline)"),
+            ("am_michael", "Michael — Smooth Conversational (en-US)"),
+            ("am_fenrir", "Fenrir — Deep Expressive (en-US)"),
+            ("am_puck", "Puck — Bright Energetic (en-US)"),
+            ("bm_fable", "Fable — Expressive British (en-GB)"),
+            ("bm_george", "George — Classic British (en-GB)"),
+        ]:
+            self._nova_kokoro_combo.addItem(label, vid)
+        nk_idx = max(0, self._nova_kokoro_combo.findData(str(v.get("nova_kokoro_voice", "am_michael+am_fenrir"))))
+        self._nova_kokoro_combo.setCurrentIndex(nk_idx)
+        lay.addWidget(self._row("NOVA Kokoro voice", self._nova_kokoro_combo))
+
+        self._sora_tts_combo = QComboBox()
+        self._sora_tts_combo.addItem("Kokoro ONNX (af_heart, Default)", "kokoro")
+        self._sora_tts_combo.addItem("Edge Neural (Ava / Aria)", "edge")
+        st_idx = max(0, self._sora_tts_combo.findData(str(v.get("sora_tts_engine", "kokoro"))))
+        self._sora_tts_combo.setCurrentIndex(st_idx)
+        lay.addWidget(self._row("SORA voice engine", self._sora_tts_combo))
+
         # Sensitivity slider
         sens_row = QHBoxLayout()
         self._threshold_slider = QSlider(Qt.Orientation.Horizontal)
@@ -232,7 +274,7 @@ class SettingsPanel(QDialog):
         spd_row = QHBoxLayout()
         self._tts_speed_slider = QSlider(Qt.Orientation.Horizontal)
         self._tts_speed_slider.setRange(80, 150)
-        self._tts_speed_slider.setValue(int(round(float(v.get("tts_speed", 1.15)) * 100)))
+        self._tts_speed_slider.setValue(int(round(float(v.get("tts_speed", 1.05)) * 100)))
         self._tts_speed_label = QLabel(f"{self._tts_speed_slider.value() / 100:.2f}x")
         self._tts_speed_label.setObjectName("monoValue")
         self._tts_speed_label.setFixedWidth(48)
@@ -462,6 +504,12 @@ class SettingsPanel(QDialog):
                 "moonshine_arch":        self._cfg.get("voice", {}).get("moonshine_arch", "medium-streaming"),
                 "vad_enabled":           self._vad_cb.isChecked(),
                 "whisper_model":         self._whisper_combo.currentText(),
+                "nova_tts_engine":       self._nova_tts_combo.currentData(),
+                "sora_tts_engine":       self._sora_tts_combo.currentData(),
+                "nova_edge_voice":       self._nova_edge_combo.currentData(),
+                "nova_kokoro_voice":     self._nova_kokoro_combo.currentData(),
+                "sora_kokoro_voice":     self._cfg.get("voice", {}).get("sora_kokoro_voice", "af_heart"),
+                "sora_edge_voice":       self._cfg.get("voice", {}).get("sora_edge_voice", "en-US-AvaNeural"),
                 "energy_threshold":      self._threshold_slider.value(),
                 "mic_device_index":      new_mic,
                 "tts_speed":             round(self._tts_speed_slider.value() / 100.0, 2),

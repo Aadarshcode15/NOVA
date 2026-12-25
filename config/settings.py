@@ -40,10 +40,10 @@ SORA_NAME        = "Sora"
 WAKE_NOVA        = "nova"
 WAKE_SORA        = "sora"
 
-# Edge TTS fallback voices — English
-NOVA_VOICE_EDGE     = "en-GB-RyanNeural"
+# Edge TTS voices — English & Indic Neural
+NOVA_VOICE_EDGE     = "en-US-AndrewNeural"
 SORA_VOICE_EDGE     = "en-US-AriaNeural"
-# Edge TTS fallback voices — Hindi / Marathi (third-tier fallback only)
+# Edge TTS voices — Hindi / Marathi
 NOVA_VOICE_EDGE_HI  = "hi-IN-MadhurNeural"
 SORA_VOICE_EDGE_HI  = "hi-IN-SwaraNeural"
 NOVA_VOICE_EDGE_MR  = "mr-IN-ManoharNeural"
@@ -66,7 +66,7 @@ VISION_MODEL      = "gemini-2.5-flash"
 
 DEFAULT_ENGINE    = Engine.GROQ
 DEFAULT_PTT_HOTKEY = "Ctrl+Space"
-TTS_SPEED          = 1.15
+TTS_SPEED          = 1.05
 
 # ── Voice / Audio ──────────────────────────────────────────
 SAMPLE_RATE       = 16000
